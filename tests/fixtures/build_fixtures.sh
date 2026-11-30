@@ -1,0 +1,120 @@
+#!/bin/sh
+# Regenerates the test fixture binaries and fixtures.h.
+# Needs GNU binutils (as/ld/objcopy/nm, with 32-bit support) and the
+# mingw-w64 cross compilers (i686-w64-mingw32-gcc, x86_64-w64-mingw32-gcc).
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+src="$here/src"
+out="$here/bin"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$out"
+
+sym() { nm "$1" | awk -v s="$2" '$3 == s { print "0x" $1 }' | head -n 1; }
+
+# COM: flat binary at offset 0x100
+as --32 -o "$tmp/com.o" "$src/com.S"
+ld -m elf_i386 -Ttext=0x100 -e _start -o "$tmp/com.elf" "$tmp/com.o"
+objcopy -O binary -j .text "$tmp/com.elf" "$out/test.com"
+COM_LOOP=$(sym "$tmp/com.elf" loop_top); COM_COUNTER=$(sym "$tmp/com.elf" counter)
+
+# MZ: header + image; offsets relative to the image (after 32-byte header)
+as --32 -o "$tmp/mz.o" "$src/mz.S"
+ld -m elf_i386 -Ttext=0 -e _start -o "$tmp/mz.elf" "$tmp/mz.o"
+objcopy -O binary -j .text "$tmp/mz.elf" "$out/test_mz.exe"
+MZ_LOOP=$(printf '0x%x' $(( $(sym "$tmp/mz.elf" loop_top) - 32 )))
+MZ_COUNTER=$(printf '0x%x' $(( $(sym "$tmp/mz.elf" counter) - 32 )))
+
+# ELF32 / ELF64: static, non-PIE
+as --32 -o "$tmp/elf32.o" "$src/elf32.S"
+ld -m elf_i386 -static -o "$out/test_elf32" "$tmp/elf32.o"
+as --64 -o "$tmp/elf64.o" "$src/elf64.S"
+ld -m elf_x86_64 -static -o "$out/test_elf64" "$tmp/elf64.o"
+for extra in spin64 fault64; do
+    as --64 -o "$tmp/$extra.o" "$src/$extra.S"
+    ld -m elf_x86_64 -static -s -o "$out/test_$extra" "$tmp/$extra.o"
+done
+E32_LOOP=$(sym "$out/test_elf32" loop_top); E32_COUNTER=$(sym "$out/test_elf32" counter)
+E64_LOOP=$(sym "$out/test_elf64" loop_top); E64_COUNTER=$(sym "$out/test_elf64" counter)
+strip "$out/test_elf32" "$out/test_elf64"
+
+# PE32 / PE64: no CRT, fixed image base
+i686-w64-mingw32-gcc -O1 -nostdlib -ffreestanding -fno-asynchronous-unwind-tables \
+    -Wl,--disable-dynamicbase,--disable-reloc-section -e _start \
+    -o "$tmp/pe32.exe" "$src/pe.c" -lkernel32
+x86_64-w64-mingw32-gcc -O1 -nostdlib -ffreestanding -fno-asynchronous-unwind-tables \
+    -Wl,--disable-dynamicbase,--disable-reloc-section -e start \
+    -o "$tmp/pe64.exe" "$src/pe.c" -lkernel32
+P32_LOOP=$(sym "$tmp/pe32.exe" loop_top); P32_COUNTER=$(sym "$tmp/pe32.exe" _counter)
+P64_LOOP=$(sym "$tmp/pe64.exe" loop_top); P64_COUNTER=$(sym "$tmp/pe64.exe" counter)
+i686-w64-mingw32-strip -o "$out/test_pe32.exe" "$tmp/pe32.exe"
+x86_64-w64-mingw32-strip -o "$out/test_pe64.exe" "$tmp/pe64.exe"
+
+# PE32 trace sample, plus a UPX-packed copy for the unpack test. UPX is
+# optional: when absent the packed fixture is left as whatever is committed.
+# PE32/PE64 trace samples (relocatable, so the rebuild's base-relocation
+# restore has something to restore), plus UPX-packed copies for the unpack
+# tests. UPX is optional: when absent the packed fixtures are left as
+# whatever is committed.
+i686-w64-mingw32-gcc -O1 -nostdlib -ffreestanding -fno-asynchronous-unwind-tables \
+    -e _start -o "$tmp/trace32.exe" "$src/trace_sample.c" -lkernel32
+i686-w64-mingw32-strip "$tmp/trace32.exe"
+cp "$tmp/trace32.exe" "$out/test_trace32.exe"
+x86_64-w64-mingw32-gcc -O1 -nostdlib -ffreestanding -fno-asynchronous-unwind-tables \
+    -e start -o "$tmp/trace64.exe" "$src/trace_sample.c" -lkernel32
+x86_64-w64-mingw32-strip "$tmp/trace64.exe"
+cp "$tmp/trace64.exe" "$out/test_trace64.exe"
+if command -v upx >/dev/null 2>&1; then
+    cp "$tmp/trace32.exe" "$out/test_trace32_upx.exe"
+    cp "$tmp/trace64.exe" "$out/test_trace64_upx.exe"
+    upx --best -q "$out/test_trace32_upx.exe" >/dev/null 2>&1 \
+        && echo "packed test_trace32_upx.exe with UPX" \
+        || echo "warning: upx failed on test_trace32_upx.exe"
+    upx --best -q "$out/test_trace64_upx.exe" >/dev/null 2>&1 \
+        && echo "packed test_trace64_upx.exe with UPX" \
+        || echo "warning: upx failed on test_trace64_upx.exe"
+
+    # UPX-packed copies of the DOS and ELF samples, for the unpack-signature
+    # tests. UPX 4.x packs these as dos/com, dos/exe, linux/i386, linux/amd64.
+    cp "$out/test.com"     "$tmp/pk.com";  cp "$out/test_mz.exe" "$tmp/pk_mz.exe"
+    cp "$out/test_elf32"   "$tmp/pk_e32";  cp "$out/test_elf64"  "$tmp/pk_e64"
+    for pair in "pk.com:test_com_upx.com" "pk_mz.exe:test_mz_upx.exe" \
+                "pk_e32:test_elf32_upx" "pk_e64:test_elf64_upx"; do
+        s=${pair%%:*}; d=${pair##*:}
+        if upx --best -q "$tmp/$s" >/dev/null 2>&1; then
+            cp "$tmp/$s" "$out/$d"; echo "packed $d with UPX"
+        else
+            echo "warning: upx failed on $d"
+        fi
+    done
+else
+    echo "warning: upx not found; packed fixtures not regenerated"
+fi
+
+# PE64 with an exported function, for the export-based symbol_name test.
+x86_64-w64-mingw32-gcc -O1 -nostdlib -ffreestanding -fno-asynchronous-unwind-tables \
+    -Wl,--export-all-symbols -e start \
+    -o "$tmp/export64.exe" "$src/export_sample.c" -lkernel32
+x86_64-w64-mingw32-strip "$tmp/export64.exe"
+cp "$tmp/export64.exe" "$out/test_export64.exe"
+
+cat > "$here/fixtures.h" <<H
+/* Generated by build_fixtures.sh - do not edit. */
+#ifndef XXDEBUG_TEST_FIXTURES_H
+#define XXDEBUG_TEST_FIXTURES_H
+/* COM/MZ values are offsets inside the code segment. */
+#define FIX_COM_LOOP     $COM_LOOP
+#define FIX_COM_COUNTER  $COM_COUNTER
+#define FIX_MZ_LOOP      $MZ_LOOP
+#define FIX_MZ_COUNTER   $MZ_COUNTER
+#define FIX_ELF32_LOOP    $E32_LOOP
+#define FIX_ELF32_COUNTER $E32_COUNTER
+#define FIX_ELF64_LOOP    $E64_LOOP
+#define FIX_ELF64_COUNTER $E64_COUNTER
+#define FIX_PE32_LOOP     $P32_LOOP
+#define FIX_PE32_COUNTER  $P32_COUNTER
+#define FIX_PE64_LOOP     $P64_LOOP
+#define FIX_PE64_COUNTER  $P64_COUNTER
+#endif
+H
+echo "fixtures written to $out"

@@ -1,0 +1,40 @@
+/* Copyright (c) 2026 hors<horsicq@gmail.com> */
+
+#ifndef XXDEBUG_INTERNAL_H
+#define XXDEBUG_INTERNAL_H
+
+#include "xxdebug/xxdebug.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+/* Small helpers shared by the backends. */
+
+/* Growable array of plain structs. */
+typedef struct xxdebug_vec {
+    void *data;
+    size_t count;
+    size_t capacity;
+    size_t item_size;
+} xxdebug_vec;
+
+void xxdebug_vec_init(xxdebug_vec *vec, size_t item_size);
+void xxdebug_vec_free(xxdebug_vec *vec);
+void *xxdebug_vec_push(xxdebug_vec *vec); /* zeroed slot or NULL */
+void xxdebug_vec_remove(xxdebug_vec *vec, size_t index);
+#define XXDEBUG_VEC_AT(vec, type, index) (&((type *)(vec)->data)[index])
+
+char *xxdebug_strdup(const char *text);
+
+/* Map a mode width to the address mask of that mode. */
+uint64_t xxdebug_mode_mask(xxdebug_mode mode);
+
+/* Native-backend memory transfer through an xxfclib xx_io process device
+ * (src/backends/xxdebug_mem.c). Returns the number of bytes transferred -
+ * 0 when io is NULL, the seek fails, or nothing moved. Each native backend
+ * applies its own fallback for any remainder. */
+struct xx_io_device;
+size_t xxdebug_io_read(struct xx_io_device *io, uint64_t address, void *buffer, size_t size);
+size_t xxdebug_io_write(struct xx_io_device *io, uint64_t address, const void *buffer, size_t size);
+
+#endif

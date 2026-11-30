@@ -1,0 +1,2276 @@
+/* Copyright (c) 2026 hors<horsicq@gmail.com> */
+
+#include "xxdebug_internal.h"
+
+#include <cdisasm/cdisasm.h>
+#include <cdisasm/cdisasm_format.h>
+
+#include <xxfclib/data/xx_data.h>
+
+#include <stdlib.h>
+#include <string.h>
+
+#define XXDEBUG_INT3 0xCCu
+#define XXDEBUG_DR7_ENABLE_MASK UINT64_C(0xFF)
+#define XXDEBUG_DR6_HIT_MASK UINT64_C(0xF)
+#define XXDEBUG_MORIBUND 32u
+
+typedef enum xxdebug_target_state {
+    XXDEBUG_TARGET_NONE = 0, /* nothing launched or attached */
+    XXDEBUG_TARGET_RUNNING,  /* resumed; an event is expected */
+    XXDEBUG_TARGET_STOPPED,  /* an event was reported, target frozen */
+    XXDEBUG_TARGET_EXITED
+} xxdebug_target_state;
+
+typedef struct xxdebug_bp_entry {
+    xxdebug_breakpoint pub;
+    xxdebug_bp_policy policy; /* Core-owned; does not alter backend/public ABI. */
+    xxdebug_sw_encoding encoding;
+    uint8_t saved[2]; /* Original bytes under the software patch. */
+    uint8_t patch[2];
+    uint8_t width;
+    uint8_t inserted;      /* Patch currently in memory (or awaiting recovery). */
+    uint8_t backend_owned; /* handled by backend->set_breakpoint */
+    uint8_t internal;      /* entry-point break, invisible to listings */
+    int hw_slot;           /* DR0-DR3 slot, -1 when none */
+} xxdebug_bp_entry;
+
+typedef struct xxdebug_retired_patch {
+    uint64_t address;
+    xxdebug_sw_encoding encoding;
+    uint8_t saved[2], patch[2], width;
+} xxdebug_retired_patch;
+
+struct xxdebug {
+    const xxdebug_backend *backend;
+    void *state;
+    xxdebug_callbacks callbacks;
+    xxdebug_target_state target;
+    uint64_t pid;
+    uint64_t current_tid;
+    xxdebug_mode mode;
+    xxdebug_vec breakpoints; /* xxdebug_bp_entry */
+    uint32_t next_id;
+    uint32_t entry_bp_id;
+    int break_on_entry;
+    int attached;
+    int last_was_exception;
+    /* Thread and IP of the last reported stop; resuming a thread still
+     * there steps over an execute breakpoint instead of re-hitting it. */
+    uint64_t parked_tid;
+    uint64_t parked_ip;
+    /* Step-over of a breakpoint the current thread is sitting on. */
+    int stepover_active;
+    uint64_t stepover_tid;
+    uint32_t stepover_bp_id;
+    uint64_t stepover_address;
+    int stepover_software;
+    xxdebug_resume_mode stepover_then;
+    int user_step_pending;
+    uint64_t user_step_tid;
+    volatile int break_requested;
+    uint32_t os_error;
+    /* Addresses whose INT3 was recently taken out of memory. A thread may
+     * have trapped on one just before (its event still queued); such a
+     * stale trap is rewound and swallowed. */
+    xxdebug_retired_patch moribund[XXDEBUG_MORIBUND];
+    unsigned moribund_next;
+    unsigned moribund_count;
+    /* Loaded modules (base+size), for export-based symbol naming. */
+    xxdebug_vec modules; /* xxdebug_module */
+    void *sym_tables;    /* cached export tables (sym_table[]) */
+    int sym_table_count;
+    char sym_name[256]; /* the last name xxdebug_symbol_name returned */
+};
+
+typedef struct {
+    uint64_t base, size;
+} xxdebug_module;
+
+static void xxdebug_note_module(xxdebug *d, uint64_t base, uint64_t size);
+static void xxdebug_forget_modules(xxdebug *d);
+static void sym_free_tables(xxdebug *d);
+
+/* ------------------------------------------------------------------------ */
+/*  Helpers                                                                 */
+/* ------------------------------------------------------------------------ */
+
+void xxdebug_vec_init(xxdebug_vec *vec, size_t item_size)
+{
+    memset(vec, 0, sizeof(*vec));
+    vec->item_size = item_size;
+}
+
+void xxdebug_vec_free(xxdebug_vec *vec)
+{
+    free(vec->data);
+    vec->data = NULL;
+    vec->count = 0;
+    vec->capacity = 0;
+}
+
+void *xxdebug_vec_push(xxdebug_vec *vec)
+{
+    void *slot;
+
+    if (vec->count == vec->capacity) {
+        size_t capacity = vec->capacity == 0 ? 8u : vec->capacity * 2u;
+        void *data = realloc(vec->data, capacity * vec->item_size);
+        if (data == NULL) return NULL;
+        vec->data = data;
+        vec->capacity = capacity;
+    }
+    slot = (uint8_t *)vec->data + vec->count * vec->item_size;
+    memset(slot, 0, vec->item_size);
+    ++vec->count;
+    return slot;
+}
+
+void xxdebug_vec_remove(xxdebug_vec *vec, size_t index)
+{
+    uint8_t *base = (uint8_t *)vec->data;
+
+    if (index >= vec->count) return;
+    memmove(base + index * vec->item_size, base + (index + 1u) * vec->item_size, (vec->count - index - 1u) * vec->item_size);
+    --vec->count;
+}
+
+char *xxdebug_strdup(const char *text)
+{
+    size_t length;
+    char *copy;
+
+    if (text == NULL) return NULL;
+    length = strlen(text);
+    copy = (char *)malloc(length + 1u);
+    if (copy != NULL) memcpy(copy, text, length + 1u);
+    return copy;
+}
+
+uint64_t xxdebug_mode_mask(xxdebug_mode mode)
+{
+    if (mode == XXDEBUG_MODE_X86_16) return UINT64_C(0xFFFF);
+    if (mode == XXDEBUG_MODE_X86_32 || mode == XXDEBUG_MODE_ARM_A32 || mode == XXDEBUG_MODE_ARM_T32 || mode == XXDEBUG_MODE_MIPS32 || mode == XXDEBUG_MODE_MIPS32_BE)
+        return UINT64_C(0xFFFFFFFF);
+    return UINT64_MAX;
+}
+
+void xxdebug_backend_set_os_error(xxdebug *owner, uint32_t code)
+{
+    if (owner != NULL) owner->os_error = code;
+}
+
+uint32_t xxdebug_os_error(const xxdebug *debugger)
+{
+    return debugger == NULL ? 0u : debugger->os_error;
+}
+
+static xxdebug_bp_entry *bp_at(xxdebug *debugger, size_t index)
+{
+    return XXDEBUG_VEC_AT(&debugger->breakpoints, xxdebug_bp_entry, index);
+}
+
+static xxdebug_bp_entry *bp_find_id(xxdebug *debugger, uint32_t id, size_t *index)
+{
+    size_t i;
+
+    for (i = 0; i < debugger->breakpoints.count; ++i) {
+        if (bp_at(debugger, i)->pub.id == id) {
+            if (index != NULL) *index = i;
+            return bp_at(debugger, i);
+        }
+    }
+    return NULL;
+}
+
+/* Enabled core-managed execute breakpoint (software or debug-register)
+ * placed at address. */
+static xxdebug_bp_entry *bp_find_exec(xxdebug *debugger, uint64_t address, int want_software)
+{
+    size_t i;
+
+    for (i = 0; i < debugger->breakpoints.count; ++i) {
+        xxdebug_bp_entry *bp = bp_at(debugger, i);
+        if (bp->backend_owned || !bp->pub.enabled || bp->pub.address != address) continue;
+        if (want_software && bp->pub.type == XXDEBUG_BP_SOFTWARE && bp->inserted) return bp;
+        if (!want_software && bp->pub.type == XXDEBUG_BP_HW_EXECUTE && bp->hw_slot >= 0) return bp;
+    }
+    return NULL;
+}
+
+static int target_live(const xxdebug *debugger)
+{
+    return debugger->target == XXDEBUG_TARGET_RUNNING || debugger->target == XXDEBUG_TARGET_STOPPED;
+}
+
+static int target_created(const xxdebug *debugger)
+{
+    /* The process exists in memory once its first event was seen. */
+    return target_live(debugger) && debugger->pid != 0;
+}
+
+/* ------------------------------------------------------------------------ */
+/*  Raw backend memory                                                      */
+/* ------------------------------------------------------------------------ */
+
+static xxdebug_status raw_read(xxdebug *debugger, uint64_t address, void *buffer, size_t size, size_t *done)
+{
+    size_t local = 0;
+    if (done == NULL) done = &local;
+    *done = 0;
+    return debugger->backend->read_memory(debugger->state, address, buffer, size, done);
+}
+
+static xxdebug_status raw_write(xxdebug *debugger, uint64_t address, const void *buffer, size_t size)
+{
+    size_t done = 0;
+    xxdebug_status status = debugger->backend->write_memory(debugger->state, address, buffer, size, &done);
+    if (status == XXDEBUG_OK && done != size) status = XXDEBUG_E_ACCESS;
+    return status;
+}
+
+/* ------------------------------------------------------------------------ */
+/*  Software breakpoints                                                    */
+/* ------------------------------------------------------------------------ */
+
+static int sw_bytes(xxdebug_sw_encoding encoding, uint8_t bytes[2])
+{
+    switch (encoding) {
+        case XXDEBUG_SW_DEFAULT:
+        case XXDEBUG_SW_INT3: bytes[0] = 0xCC; return 1;
+        case XXDEBUG_SW_ICEBP: bytes[0] = 0xF1; return 1;
+        case XXDEBUG_SW_INT3_LONG:
+            bytes[0] = 0xCD;
+            bytes[1] = 0x03;
+            return 2;
+        case XXDEBUG_SW_UD2:
+            bytes[0] = 0x0F;
+            bytes[1] = 0x0B;
+            return 2;
+        case XXDEBUG_SW_HLT: bytes[0] = 0xF4; return 1;
+        default: return 0;
+    }
+}
+
+static int sw_conflict(xxdebug *debugger, const xxdebug_bp_entry *ignore, uint64_t address, const uint8_t patch[2], uint8_t width)
+{
+    for (size_t i = 0; i < debugger->breakpoints.count; ++i) {
+        const xxdebug_bp_entry *other = bp_at(debugger, i);
+        if (other == ignore || other->backend_owned || other->pub.type != XXDEBUG_BP_SOFTWARE) continue;
+        if (address <= other->pub.address ? other->pub.address - address >= width : address - other->pub.address >= other->width) continue;
+        if (address == other->pub.address && width == other->width && !memcmp(patch, other->patch, width)) continue;
+        return 1;
+    }
+    return 0;
+}
+
+/* Two-byte patches must fit within one original instruction so reinserting
+ * after a single-step cannot overwrite the next instruction's current PC. */
+static xxdebug_status sw_instruction_valid(xxdebug *debugger, uint64_t address, uint64_t write_address, const uint8_t *write_data, size_t write_size)
+{
+    uint8_t code[15];
+    size_t got = 0;
+    xxdebug_mode mode;
+    cdisasm_mode decode_mode;
+    cdisasm_x86_instruction instruction;
+    cdisasm_x86_decode_flags flags;
+    xxdebug_status status;
+    uint32_t length;
+    if (!target_created(debugger)) return XXDEBUG_E_STATE;
+    status = xxdebug_get_mode(debugger, 0, &mode);
+    if (status != XXDEBUG_OK) return status;
+    if (mode != XXDEBUG_MODE_X86_16 && mode != XXDEBUG_MODE_X86_32 && mode != XXDEBUG_MODE_X86_64) return XXDEBUG_E_UNSUPPORTED;
+    decode_mode = mode == XXDEBUG_MODE_X86_16 ? CDISASM_X86_MODE_16 : mode == XXDEBUG_MODE_X86_32 ? CDISASM_X86_MODE_32 : CDISASM_X86_MODE_64;
+    (void)xxdebug_read_memory(debugger, address, code, sizeof(code), &got);
+    if (got < 2) return XXDEBUG_E_ACCESS;
+    for (size_t byte = 0; byte < got; ++byte) {
+        if (byte > UINT64_MAX - address) break;
+        uint64_t location = address + byte;
+        if (write_data && location >= write_address && location - write_address < write_size) code[byte] = write_data[location - write_address];
+    }
+    memset(&instruction, 0, sizeof(instruction));
+    int have_flags = cdisasm_x86_cpu_decode_flag_mask(CDISASM_CPU_X86, decode_mode, &flags) == CDISASM_STATUS_OK;
+    length = cdisasm_x86_decode(CDISASM_CPU_X86, decode_mode, code, got, address, have_flags ? &flags : NULL, &instruction);
+    if (!length && got >= 4 && code[0] == 0xF3 && code[1] == 0x0F && code[2] == 0x1E && (code[3] == 0xFA || code[3] == 0xFB)) length = 4;
+    return length >= 2 ? XXDEBUG_OK : XXDEBUG_E_INVALID_ARGUMENT;
+}
+
+static xxdebug_status sw_insert(xxdebug *debugger, xxdebug_bp_entry *bp)
+{
+    xxdebug_status status;
+    size_t i, done = 0;
+
+    if (bp->inserted) return bp->inserted == 1 ? XXDEBUG_OK : XXDEBUG_E_STATE;
+    if (sw_conflict(debugger, bp, bp->pub.address, bp->patch, bp->width)) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (bp->width == 2) {
+        status = sw_instruction_valid(debugger, bp->pub.address, 0, NULL, 0);
+        if (status != XXDEBUG_OK) return status;
+    }
+    /* An identical breakpoint at the same address already owns the patch. */
+    for (i = 0; i < debugger->breakpoints.count; ++i) {
+        xxdebug_bp_entry *other = bp_at(debugger, i);
+        if (other != bp && other->inserted && other->pub.address == bp->pub.address) {
+            if (other->inserted != 1) return XXDEBUG_E_STATE;
+            memcpy(bp->saved, other->saved, bp->width);
+            bp->inserted = 1;
+            return XXDEBUG_OK;
+        }
+    }
+    status = raw_read(debugger, bp->pub.address, bp->saved, bp->width, &done);
+    if (status == XXDEBUG_OK && done != bp->width) status = XXDEBUG_E_ACCESS;
+    if (status != XXDEBUG_OK) return status;
+    status = raw_write(debugger, bp->pub.address, bp->patch, bp->width);
+    if (status != XXDEBUG_OK) {
+        /* A backend can modify a prefix before reporting failure. Never
+         * forget the saved originals if restoration also fails. */
+        if (raw_write(debugger, bp->pub.address, bp->saved, bp->width) != XXDEBUG_OK) bp->inserted = 2;
+        return status;
+    }
+    bp->inserted = 1;
+    return XXDEBUG_OK;
+}
+
+static xxdebug_status sw_restore_bytes(xxdebug *debugger, xxdebug_bp_entry *bp)
+{
+    xxdebug_status status;
+    if (debugger->target == XXDEBUG_TARGET_EXITED) {
+        bp->inserted = 0;
+        return XXDEBUG_OK;
+    }
+    status = raw_write(debugger, bp->pub.address, bp->saved, bp->width);
+    if (status != XXDEBUG_OK) {
+        /* Keep a failed restore represented and try to leave the installed
+         * patch coherent. A subsequent removal can retry the saved bytes. */
+        if (raw_write(debugger, bp->pub.address, bp->patch, bp->width) != XXDEBUG_OK) bp->inserted = 2;
+        return status;
+    }
+    bp->inserted = 0;
+    if (bp->encoding <= XXDEBUG_SW_INT3_LONG) {
+        xxdebug_retired_patch *retired = &debugger->moribund[debugger->moribund_next];
+        retired->address = bp->pub.address;
+        retired->encoding = bp->encoding;
+        retired->width = bp->width;
+        memcpy(retired->saved, bp->saved, bp->width);
+        memcpy(retired->patch, bp->patch, bp->width);
+        debugger->moribund_next = (debugger->moribund_next + 1u) % XXDEBUG_MORIBUND;
+        if (debugger->moribund_count < XXDEBUG_MORIBUND) ++debugger->moribund_count;
+    }
+    return XXDEBUG_OK;
+}
+
+static xxdebug_status sw_remove(xxdebug *debugger, xxdebug_bp_entry *bp)
+{
+    if (!bp->inserted) return XXDEBUG_OK;
+    for (size_t i = 0; i < debugger->breakpoints.count; ++i) {
+        xxdebug_bp_entry *other = bp_at(debugger, i);
+        if (other != bp && other->inserted && other->pub.address == bp->pub.address) {
+            bp->inserted = 0;
+            return XXDEBUG_OK; /* Still needed by the other identical entry. */
+        }
+    }
+    return sw_restore_bytes(debugger, bp);
+}
+
+static xxdebug_status sw_lift_address(xxdebug *debugger, xxdebug_bp_entry *bp)
+{
+    xxdebug_status status = sw_restore_bytes(debugger, bp);
+    for (size_t i = 0; i < debugger->breakpoints.count; ++i) {
+        xxdebug_bp_entry *other = bp_at(debugger, i);
+        if (other->backend_owned || other->pub.type != XXDEBUG_BP_SOFTWARE || other->pub.address != bp->pub.address || !other->inserted) continue;
+        if (status == XXDEBUG_OK) other->inserted = 0;
+        else if (bp->inserted == 2) other->inserted = 2;
+    }
+    return status;
+}
+
+static int sw_origin_matches(const xxdebug *debugger, const xxdebug_event *event, xxdebug_sw_encoding encoding)
+{
+    switch (encoding) {
+        case XXDEBUG_SW_DEFAULT:
+        case XXDEBUG_SW_INT3:
+        case XXDEBUG_SW_INT3_LONG:
+            return event->kind == XXDEBUG_EVENT_BREAKPOINT &&
+                   ((event->reserved & XXDEBUG_EVENT_ORIGIN_X86_INT3) || (!(debugger->backend->caps & XXDEBUG_CAP_SOFTWARE_ENCODINGS) && !event->reserved));
+        case XXDEBUG_SW_ICEBP:
+            return (event->kind == XXDEBUG_EVENT_BREAKPOINT || event->kind == XXDEBUG_EVENT_SINGLE_STEP) && (event->reserved & XXDEBUG_EVENT_ORIGIN_X86_ICEBP) &&
+                   (event->kind != XXDEBUG_EVENT_SINGLE_STEP || !(event->u.step.dr6 & UINT64_C(0xE00F)));
+        case XXDEBUG_SW_UD2:
+            return event->kind == XXDEBUG_EVENT_EXCEPTION && event->u.exception.code == XXDEBUG_EXC_ILLEGAL_INSTRUCTION &&
+                   (event->reserved & XXDEBUG_EVENT_ORIGIN_X86_UD);
+        case XXDEBUG_SW_HLT:
+            return event->kind == XXDEBUG_EVENT_EXCEPTION &&
+                   (event->u.exception.code == XXDEBUG_EXC_PRIVILEGED || event->u.exception.code == XXDEBUG_EXC_ACCESS_VIOLATION) &&
+                   (event->reserved & XXDEBUG_EVENT_ORIGIN_X86_GP);
+        default: return 0;
+    }
+}
+
+static xxdebug_bp_entry *sw_match_event(xxdebug *debugger, xxdebug_event *event, xxdebug_x86_regs *regs)
+{
+    for (size_t i = 0; i < debugger->breakpoints.count; ++i) {
+        xxdebug_bp_entry *bp = bp_at(debugger, i);
+        uint8_t bytes[2];
+        size_t done = 0;
+        if (bp->backend_owned || !bp->pub.enabled || bp->inserted != 1 || bp->pub.type != XXDEBUG_BP_SOFTWARE || !sw_origin_matches(debugger, event, bp->encoding))
+            continue;
+        unsigned advance = bp->encoding == XXDEBUG_SW_UD2 || bp->encoding == XXDEBUG_SW_HLT ? 0 : bp->width;
+        if (regs->pc < advance || regs->pc - advance != bp->pub.address) continue;
+        if (raw_read(debugger, bp->pub.address, bytes, bp->width, &done) != XXDEBUG_OK || done != bp->width || memcmp(bytes, bp->patch, bp->width)) continue;
+        if (advance) {
+            regs->ip -= advance;
+            if (debugger->backend->set_regs(debugger->state, event->tid, regs) != XXDEBUG_OK) return NULL;
+        }
+        return bp;
+    }
+    return NULL;
+}
+
+/* Only trap encodings advance PC. Fault encodings remain visible exceptions
+ * after removal, already at the original instruction, avoiding false matches
+ * against an unrelated illegal-instruction or protection fault. */
+static int sw_stale_trap(xxdebug *debugger, const xxdebug_event *event, xxdebug_x86_regs *regs)
+{
+    for (unsigned i = 0; i < debugger->moribund_count; ++i) {
+        const xxdebug_retired_patch *retired = &debugger->moribund[i];
+        uint8_t bytes[2];
+        size_t done = 0;
+        if (!retired->width || !sw_origin_matches(debugger, event, retired->encoding) || regs->pc < retired->width || regs->pc - retired->width != retired->address)
+            continue;
+        if (raw_read(debugger, retired->address, bytes, retired->width, &done) != XXDEBUG_OK || done != retired->width || memcmp(bytes, retired->saved, retired->width) ||
+            !memcmp(bytes, retired->patch, retired->width))
+            continue;
+        regs->ip -= retired->width;
+        return debugger->backend->set_regs(debugger->state, event->tid, regs) == XXDEBUG_OK;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------------ */
+/*  Debug-register breakpoints                                              */
+/* ------------------------------------------------------------------------ */
+
+static uint64_t dr7_len_bits(uint32_t size)
+{
+    switch (size) {
+        case 2: return 1u;
+        case 4: return 3u;
+        case 8: return 2u;
+        default: return 0u;
+    }
+}
+
+static uint64_t dr7_rw_bits(xxdebug_bp_type type)
+{
+    switch (type) {
+        case XXDEBUG_BP_HW_WRITE: return 1u;
+        case XXDEBUG_BP_HW_ACCESS: return 3u;
+        default: return 0u;
+    }
+}
+
+static void hw_compose(xxdebug *debugger, xxdebug_x86_regs *regs)
+{
+    uint64_t dr7 = regs->dr[7];
+    size_t i;
+    int slot;
+
+    for (slot = 0; slot < 4; ++slot) {
+        dr7 &= ~(UINT64_C(3) << (slot * 2));
+        dr7 &= ~(UINT64_C(0xF) << (16 + slot * 4));
+    }
+    for (i = 0; i < debugger->breakpoints.count; ++i) {
+        xxdebug_bp_entry *bp = bp_at(debugger, i);
+        if (bp->backend_owned || bp->hw_slot < 0 || !bp->pub.enabled) continue;
+        slot = bp->hw_slot;
+        regs->dr[slot] = bp->pub.address;
+        dr7 |= UINT64_C(1) << (slot * 2);
+        dr7 |= (dr7_rw_bits(bp->pub.type) | (bp->pub.type == XXDEBUG_BP_HW_EXECUTE ? 0u : dr7_len_bits(bp->pub.size) << 2)) << (16 + slot * 4);
+    }
+    regs->dr[7] = dr7;
+}
+
+static xxdebug_status hw_apply_thread(xxdebug *debugger, uint64_t tid)
+{
+    xxdebug_x86_regs regs;
+    xxdebug_status status;
+
+    if (debugger->backend->get_regs == NULL || debugger->backend->set_regs == NULL) return XXDEBUG_E_UNSUPPORTED;
+    status = debugger->backend->get_regs(debugger->state, tid, &regs);
+    if (status != XXDEBUG_OK) return status;
+    hw_compose(debugger, &regs);
+    return debugger->backend->set_regs(debugger->state, tid, &regs);
+}
+
+static xxdebug_status hw_apply_all(xxdebug *debugger)
+{
+    uint64_t tids[256];
+    size_t count = 0;
+    size_t i;
+    xxdebug_status status;
+    xxdebug_status result = XXDEBUG_OK;
+
+    if (!target_created(debugger) || (debugger->backend->caps & XXDEBUG_CAP_DEBUG_REGS) == 0 || (debugger->backend->caps & XXDEBUG_CAP_OWN_BREAKPOINTS) != 0) {
+        return XXDEBUG_OK;
+    }
+    status = debugger->backend->list_threads(debugger->state, tids, sizeof(tids) / sizeof(tids[0]), &count);
+    if (status != XXDEBUG_OK) return status;
+    if (count > sizeof(tids) / sizeof(tids[0])) count = sizeof(tids) / sizeof(tids[0]);
+    for (i = 0; i < count; ++i) {
+        status = hw_apply_thread(debugger, tids[i]);
+        if (status != XXDEBUG_OK) result = status;
+    }
+    return result;
+}
+
+static int hw_free_slot(xxdebug *debugger)
+{
+    int used[4] = {0, 0, 0, 0};
+    size_t i;
+    int slot;
+
+    for (i = 0; i < debugger->breakpoints.count; ++i) {
+        xxdebug_bp_entry *bp = bp_at(debugger, i);
+        if (!bp->backend_owned && bp->hw_slot >= 0) used[bp->hw_slot] = 1;
+    }
+    for (slot = 0; slot < 4; ++slot) {
+        if (!used[slot]) return slot;
+    }
+    return -1;
+}
+
+/* ------------------------------------------------------------------------ */
+/*  Breakpoint placement                                                    */
+/* ------------------------------------------------------------------------ */
+
+static xxdebug_status bp_arm(xxdebug *debugger, xxdebug_bp_entry *bp)
+{
+    if (bp->backend_owned) {
+        return debugger->backend->set_breakpoint(debugger->state, &bp->pub);
+    }
+    if (bp->pub.type == XXDEBUG_BP_SOFTWARE) {
+        return target_created(debugger) ? sw_insert(debugger, bp) : XXDEBUG_OK;
+    }
+    return hw_apply_all(debugger);
+}
+
+static xxdebug_status bp_disarm(xxdebug *debugger, xxdebug_bp_entry *bp)
+{
+    if (bp->backend_owned) {
+        return debugger->backend->remove_breakpoint(debugger->state, &bp->pub);
+    }
+    if (bp->pub.type == XXDEBUG_BP_SOFTWARE) {
+        return target_created(debugger) ? sw_remove(debugger, bp) : XXDEBUG_OK;
+    }
+    return XXDEBUG_OK; /* caller re-applies debug registers */
+}
+
+static int bp_is_execute(xxdebug_bp_type type)
+{
+    return type == XXDEBUG_BP_SOFTWARE || type == XXDEBUG_BP_HW_EXECUTE || type == XXDEBUG_BP_HIDDEN;
+}
+
+static int bp_is_hidden(xxdebug_bp_type type)
+{
+    return type == XXDEBUG_BP_HIDDEN || type == XXDEBUG_BP_HIDDEN_READ || type == XXDEBUG_BP_HIDDEN_WRITE || type == XXDEBUG_BP_HIDDEN_ACCESS;
+}
+
+xxdebug_status xxdebug_get_breakpoint_support(xxdebug *debugger, uint64_t tid, xxdebug_bp_type type, xxdebug_bp_support *support)
+{
+    xxdebug_caps caps;
+    xxdebug_mode mode;
+    int own;
+    if (support) memset(support, 0, sizeof(*support));
+    if (!debugger || !support || type < XXDEBUG_BP_SOFTWARE || type > XXDEBUG_BP_HIDDEN_ACCESS) return XXDEBUG_E_INVALID_ARGUMENT;
+    caps = debugger->backend->caps;
+    own = (caps & XXDEBUG_CAP_OWN_BREAKPOINTS) != 0;
+    if (bp_is_hidden(type)) {
+        if (!own || !(caps & XXDEBUG_CAP_HIDDEN_BREAKPOINTS) || (type != XXDEBUG_BP_HIDDEN && !(caps & XXDEBUG_CAP_HIDDEN_DATA_BREAKPOINTS)))
+            return XXDEBUG_E_UNSUPPORTED;
+    } else if (type == XXDEBUG_BP_HW_EXECUTE) {
+        if (!(caps & (own ? XXDEBUG_CAP_HW_EXECUTE_BREAKPOINTS : XXDEBUG_CAP_DEBUG_REGS))) return XXDEBUG_E_UNSUPPORTED;
+    } else if (type != XXDEBUG_BP_SOFTWARE) {
+        if (own) {
+            if (!(caps & XXDEBUG_CAP_DATA_BREAKPOINTS) || (type == XXDEBUG_BP_HW_READ && !(caps & XXDEBUG_CAP_READ_BREAKPOINTS))) return XXDEBUG_E_UNSUPPORTED;
+        } else if (type == XXDEBUG_BP_HW_READ || !(caps & XXDEBUG_CAP_DEBUG_REGS)) return XXDEBUG_E_UNSUPPORTED;
+    }
+    /* Owned data checks are independent of CPU register width and need no
+     * register reads. Native data width follows the selected stopped thread. */
+    if (!bp_is_execute(type) && own) {
+        support->sizes = 1u | 2u | 4u | 8u;
+        return XXDEBUG_OK;
+    }
+    mode = debugger->mode;
+    if (debugger->target == XXDEBUG_TARGET_STOPPED) {
+        xxdebug_status status = xxdebug_get_mode(debugger, tid, &mode);
+        if (status != XXDEBUG_OK) return status;
+    }
+    if (bp_is_execute(type)) {
+        support->sizes = 1u;
+        if (own && (mode == XXDEBUG_MODE_ARM64 || mode == XXDEBUG_MODE_ARM64E || mode == XXDEBUG_MODE_ARM_A32 || mode == XXDEBUG_MODE_MIPS32 ||
+                    mode == XXDEBUG_MODE_MIPS32_BE || mode == XXDEBUG_MODE_MIPS64 || mode == XXDEBUG_MODE_MIPS64_BE))
+            support->sizes |= 4u;
+        if (own && mode == XXDEBUG_MODE_ARM_T32) support->sizes |= 2u;
+    } else {
+        support->sizes = 1u | 2u | 4u;
+        if (mode == XXDEBUG_MODE_X86_64) support->sizes |= 8u;
+        support->aligned = 1;
+    }
+    return XXDEBUG_OK;
+}
+
+xxdebug_status xxdebug_get_software_breakpoint_encodings(xxdebug *debugger, uint64_t tid, uint32_t *mask)
+{
+    xxdebug_mode mode;
+    if (mask) *mask = 0;
+    if (!debugger || !mask) return XXDEBUG_E_INVALID_ARGUMENT;
+    if ((debugger->backend->caps & (XXDEBUG_CAP_OWN_BREAKPOINTS | XXDEBUG_CAP_EMULATED)) == 0 && (debugger->backend->caps & XXDEBUG_CAP_SOFTWARE_ENCODINGS)) {
+        mode = debugger->mode;
+        if (debugger->target == XXDEBUG_TARGET_STOPPED) {
+            xxdebug_status status = xxdebug_get_mode(debugger, tid, &mode);
+            if (status != XXDEBUG_OK) return status;
+        }
+        if (mode == XXDEBUG_MODE_UNKNOWN || mode == XXDEBUG_MODE_X86_16 || mode == XXDEBUG_MODE_X86_32 || mode == XXDEBUG_MODE_X86_64) {
+            *mask = UINT32_C(0x3F);
+            return XXDEBUG_OK;
+        }
+    }
+    *mask = 1u << XXDEBUG_SW_DEFAULT;
+    return XXDEBUG_OK;
+}
+
+static xxdebug_status bp_add(xxdebug *debugger, xxdebug_bp_type type, uint64_t address, uint32_t size, xxdebug_bp_flags flags, const xxdebug_bp_policy *policy,
+                             xxdebug_sw_encoding encoding, int internal, uint32_t *id)
+{
+    xxdebug_bp_entry *bp;
+    xxdebug_status status;
+    int own = (debugger->backend->caps & XXDEBUG_CAP_OWN_BREAKPOINTS) != 0;
+    int slot = -1;
+    uint32_t new_id;
+    uint32_t encodings;
+    uint8_t patch[2] = {0, 0}, width = 0;
+
+    xxdebug_bp_support support;
+    /* Capability, width, alignment and overflow checks happen before any
+     * slot, public id or vector allocation, including disabled creation. */
+    status = xxdebug_get_breakpoint_support(debugger, 0, type, &support);
+    if (status != XXDEBUG_OK) return status;
+    if (encoding > XXDEBUG_SW_HLT || (type != XXDEBUG_BP_SOFTWARE && encoding != XXDEBUG_SW_DEFAULT)) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (type == XXDEBUG_BP_SOFTWARE) {
+        status = xxdebug_get_software_breakpoint_encodings(debugger, 0, &encodings);
+        if (status != XXDEBUG_OK) return status;
+        if (!(encodings & (1u << encoding))) return XXDEBUG_E_UNSUPPORTED;
+        if (!own) width = (uint8_t)sw_bytes(encoding, patch);
+        if (width && ((uint64_t)(width - 1u) > UINT64_MAX - address || sw_conflict(debugger, NULL, address, patch, width))) return XXDEBUG_E_INVALID_ARGUMENT;
+        if (width == 2) {
+            status = sw_instruction_valid(debugger, address, 0, NULL, 0);
+            if (status != XXDEBUG_OK) return status;
+        }
+    }
+    if (bp_is_execute(type) && size == 0) size = 1u;
+    if ((size != 1u && size != 2u && size != 4u && size != 8u) || !(support.sizes & size)) return XXDEBUG_E_INVALID_ARGUMENT;
+    if ((uint64_t)(size - 1u) > UINT64_MAX - address || (support.aligned && (address & (uint64_t)(size - 1u)))) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (!own && type != XXDEBUG_BP_SOFTWARE) {
+        slot = hw_free_slot(debugger);
+        if (slot < 0) return XXDEBUG_E_NO_RESOURCES;
+    }
+    bp = (xxdebug_bp_entry *)xxdebug_vec_push(&debugger->breakpoints);
+    if (bp == NULL) return XXDEBUG_E_OUT_OF_MEMORY;
+    new_id = debugger->next_id++;
+    bp->pub.id = new_id;
+    bp->pub.type = type;
+    bp->pub.flags = flags;
+    bp->pub.size = size;
+    bp->pub.address = address;
+    bp->pub.enabled = (flags & XXDEBUG_BPF_DISABLED) == 0;
+    bp->policy = *policy;
+    bp->encoding = encoding;
+    bp->width = width;
+    memcpy(bp->patch, patch, sizeof(patch));
+    bp->backend_owned = (uint8_t)own;
+    bp->internal = (uint8_t)internal;
+    bp->hw_slot = slot;
+    status = bp->pub.enabled ? bp_arm(debugger, bp) : XXDEBUG_OK;
+    if (status != XXDEBUG_OK) {
+        if (bp->inserted) {
+            bp->internal = 0; /* Failed entry patches must be discoverable for recovery. */
+            if (id) *id = new_id;
+            return status; /* Retain saved bytes for a failed rollback. */
+        }
+        size_t index;
+        if (bp_find_id(debugger, new_id, &index) != NULL) xxdebug_vec_remove(&debugger->breakpoints, index);
+        if (slot >= 0) hw_apply_all(debugger);
+        return status;
+    }
+    if (id != NULL) *id = new_id;
+    return XXDEBUG_OK;
+}
+
+static xxdebug_status bp_delete(xxdebug *debugger, uint32_t id)
+{
+    size_t index;
+    xxdebug_bp_entry *bp = bp_find_id(debugger, id, &index);
+    xxdebug_status status = XXDEBUG_OK;
+    int was_hw;
+
+    if (bp == NULL) return XXDEBUG_E_NOT_FOUND;
+    was_hw = !bp->backend_owned && bp->hw_slot >= 0;
+    if ((bp->pub.enabled || bp->inserted) && target_live(debugger)) {
+        status = bp_disarm(debugger, bp);
+    } else if (bp->backend_owned) {
+        status = debugger->backend->remove_breakpoint(debugger->state, &bp->pub);
+        if (status == XXDEBUG_E_NOT_FOUND) status = XXDEBUG_OK;                       /* disabled or already exited */
+        if (status == XXDEBUG_E_STATE && !target_live(debugger)) status = XXDEBUG_OK; /* native teardown discarded it */
+    }
+    if (status != XXDEBUG_OK) return status;
+    xxdebug_vec_remove(&debugger->breakpoints, index);
+    if (was_hw) hw_apply_all(debugger);
+    if (debugger->stepover_bp_id == id) debugger->stepover_bp_id = 0;
+    return status;
+}
+
+/* ------------------------------------------------------------------------ */
+/*  Lifecycle                                                               */
+/* ------------------------------------------------------------------------ */
+
+xxdebug_status xxdebug_create(const xxdebug_backend *backend, const xxdebug_callbacks *callbacks, xxdebug **out)
+{
+    xxdebug *debugger;
+    xxdebug_status status;
+
+    if (out != NULL) *out = NULL;
+    if (backend == NULL || out == NULL || backend->abi != XXDEBUG_BACKEND_ABI || backend->open == NULL || backend->close == NULL || backend->launch == NULL ||
+        backend->wait_event == NULL || backend->resume == NULL || backend->read_memory == NULL || backend->write_memory == NULL || backend->list_threads == NULL ||
+        backend->terminate == NULL) {
+        return XXDEBUG_E_INVALID_ARGUMENT;
+    }
+    if ((backend->get_regs == NULL || backend->set_regs == NULL) &&
+        (((backend->get_arm64_regs == NULL || backend->set_arm64_regs == NULL) && (backend->get_arm32_regs == NULL || backend->set_arm32_regs == NULL) &&
+          (backend->get_mips_regs == NULL || backend->set_mips_regs == NULL) && (backend->get_mips64_regs == NULL || backend->set_mips64_regs == NULL)) ||
+         (backend->caps & XXDEBUG_CAP_OWN_BREAKPOINTS) == 0)) {
+        return XXDEBUG_E_INVALID_ARGUMENT;
+    }
+    if ((backend->caps & XXDEBUG_CAP_DEBUG_REGS) != 0 && (backend->get_regs == NULL || backend->set_regs == NULL)) return XXDEBUG_E_INVALID_ARGUMENT;
+    if ((backend->caps & XXDEBUG_CAP_OWN_BREAKPOINTS) != 0 && (backend->set_breakpoint == NULL || backend->remove_breakpoint == NULL)) {
+        return XXDEBUG_E_INVALID_ARGUMENT;
+    }
+    debugger = (xxdebug *)calloc(1, sizeof(*debugger));
+    if (debugger == NULL) return XXDEBUG_E_OUT_OF_MEMORY;
+    debugger->backend = backend;
+    debugger->next_id = 1u;
+    xxdebug_vec_init(&debugger->breakpoints, sizeof(xxdebug_bp_entry));
+    xxdebug_vec_init(&debugger->modules, sizeof(xxdebug_module));
+    if (callbacks != NULL) debugger->callbacks = *callbacks;
+    status = backend->open(&debugger->state, debugger);
+    if (status != XXDEBUG_OK) {
+        free(debugger);
+        return status;
+    }
+    *out = debugger;
+    return XXDEBUG_OK;
+}
+
+void xxdebug_destroy(xxdebug *debugger)
+{
+    if (debugger == NULL) return;
+    if (debugger->attached && debugger->target == XXDEBUG_TARGET_RUNNING && xxdebug_break(debugger) == XXDEBUG_OK) {
+        /* An attached process is left running: stop it to detach. */
+        xxdebug_event event;
+        while (debugger->target == XXDEBUG_TARGET_RUNNING && xxdebug_wait_event(debugger, &event, 5000) == XXDEBUG_OK && event.kind != XXDEBUG_EVENT_BREAK_IN &&
+               debugger->target == XXDEBUG_TARGET_STOPPED) {
+            if (xxdebug_continue(debugger, 0) != XXDEBUG_OK) break;
+        }
+    }
+    if (target_live(debugger)) {
+        if (debugger->attached) {
+            /* A failed detach never grants permission to kill an attached
+             * process. close performs backend-specific best-effort cleanup. */
+            if (debugger->target == XXDEBUG_TARGET_STOPPED) (void)xxdebug_detach(debugger);
+        } else {
+            debugger->backend->terminate(debugger->state, -1);
+        }
+    }
+    debugger->backend->close(debugger->state);
+    sym_free_tables(debugger);
+    xxdebug_vec_free(&debugger->modules);
+    xxdebug_vec_free(&debugger->breakpoints);
+    free(debugger);
+}
+
+const xxdebug_backend *xxdebug_get_backend(const xxdebug *debugger)
+{
+    return debugger == NULL ? NULL : debugger->backend;
+}
+
+void xxdebug_set_callbacks(xxdebug *debugger, const xxdebug_callbacks *callbacks)
+{
+    if (debugger == NULL) return;
+    if (callbacks == NULL) memset(&debugger->callbacks, 0, sizeof(debugger->callbacks));
+    else debugger->callbacks = *callbacks;
+}
+
+static void reset_target(xxdebug *debugger)
+{
+    size_t i;
+
+    debugger->pid = 0;
+    debugger->current_tid = 0;
+    debugger->mode = XXDEBUG_MODE_UNKNOWN;
+    debugger->entry_bp_id = 0;
+    debugger->stepover_active = 0;
+    debugger->user_step_pending = 0;
+    debugger->last_was_exception = 0;
+    debugger->break_requested = 0;
+    debugger->parked_tid = 0;
+    debugger->attached = 0;
+    debugger->moribund_count = 0;
+    debugger->moribund_next = 0;
+    xxdebug_forget_modules(debugger);
+    for (i = debugger->breakpoints.count; i > 0; --i) {
+        xxdebug_bp_entry *bp = bp_at(debugger, i - 1u);
+        bp->inserted = 0;
+        if (bp->internal) {
+            if (bp->backend_owned) (void)debugger->backend->remove_breakpoint(debugger->state, &bp->pub);
+            xxdebug_vec_remove(&debugger->breakpoints, i - 1u);
+        } else if (bp->backend_owned && (debugger->backend->caps & XXDEBUG_CAP_EMULATED) == 0) {
+            /* Native backend teardown discards physical trap records. The
+             * emulator intentionally retains address checks across launches. */
+            bp->pub.enabled = 0;
+        }
+    }
+}
+
+xxdebug_status xxdebug_launch(xxdebug *debugger, const xxdebug_launch_options *options)
+{
+    xxdebug_status status;
+
+    if (debugger == NULL || options == NULL || options->path == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (target_live(debugger)) return XXDEBUG_E_STATE;
+    reset_target(debugger);
+    debugger->break_on_entry = (options->flags & XXDEBUG_LAUNCH_BREAK_ON_ENTRY) != 0;
+    status = debugger->backend->launch(debugger->state, options);
+    if (status == XXDEBUG_OK) debugger->target = XXDEBUG_TARGET_RUNNING;
+    return status;
+}
+
+xxdebug_status xxdebug_attach(xxdebug *debugger, uint64_t pid)
+{
+    xxdebug_status status;
+
+    if (debugger == NULL || pid == 0) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (debugger->backend->attach == NULL) return XXDEBUG_E_UNSUPPORTED;
+    if (target_live(debugger)) return XXDEBUG_E_STATE;
+    reset_target(debugger);
+    debugger->break_on_entry = 0;
+    status = debugger->backend->attach(debugger->state, pid);
+    if (status == XXDEBUG_OK) {
+        debugger->target = XXDEBUG_TARGET_RUNNING;
+        debugger->attached = 1;
+    }
+    return status;
+}
+
+xxdebug_status xxdebug_detach(xxdebug *debugger)
+{
+    size_t i;
+    xxdebug_status status;
+
+    if (debugger == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (debugger->backend->detach == NULL) return XXDEBUG_E_UNSUPPORTED;
+    if (debugger->target != XXDEBUG_TARGET_STOPPED) return XXDEBUG_E_STATE;
+    for (i = 0; i < debugger->breakpoints.count; ++i) {
+        xxdebug_bp_entry *bp = bp_at(debugger, i);
+        if (bp->backend_owned) continue;
+        if (bp->pub.type == XXDEBUG_BP_SOFTWARE) {
+            status = sw_remove(debugger, bp);
+            if (status != XXDEBUG_OK) return status;
+        } else bp->pub.enabled = 0;
+    }
+    status = hw_apply_all(debugger);
+    if (status != XXDEBUG_OK) return status;
+    status = debugger->backend->detach(debugger->state);
+    if (status == XXDEBUG_OK) {
+        debugger->target = XXDEBUG_TARGET_NONE;
+        reset_target(debugger);
+    }
+    return status;
+}
+
+xxdebug_status xxdebug_terminate(xxdebug *debugger, int exit_code)
+{
+    xxdebug_status status;
+
+    if (debugger == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (!target_live(debugger)) return XXDEBUG_E_STATE;
+    status = debugger->backend->terminate(debugger->state, exit_code);
+    if (status == XXDEBUG_OK) {
+        /* The exit is still reported through wait_event. */
+        debugger->target = XXDEBUG_TARGET_RUNNING;
+        debugger->stepover_active = 0;
+        debugger->user_step_pending = 0;
+    }
+    return status;
+}
+
+/* ------------------------------------------------------------------------ */
+/*  Resume                                                                  */
+/* ------------------------------------------------------------------------ */
+
+static xxdebug_status do_resume(xxdebug *debugger, xxdebug_resume_mode mode, uint64_t tid, int pass)
+{
+    xxdebug_x86_regs regs;
+    xxdebug_bp_entry *bp = NULL;
+    xxdebug_status status;
+
+    if (debugger->target != XXDEBUG_TARGET_STOPPED) return XXDEBUG_E_STATE;
+    for (size_t i = 0; i < debugger->breakpoints.count; ++i)
+        if (bp_at(debugger, i)->inserted == 2) return XXDEBUG_E_STATE;
+    if (tid == 0) tid = debugger->current_tid;
+    if (!debugger->last_was_exception) pass = 0;
+
+    if (debugger->stepover_active) {
+        /* Another event was reported while a breakpoint is lifted for a
+         * step-over: only the stepping thread may run until it completes;
+         * the requested mode applies afterwards. */
+        if (mode == XXDEBUG_RESUME_STEP && tid == debugger->stepover_tid) {
+            debugger->stepover_then = XXDEBUG_RESUME_STEP;
+            debugger->user_step_pending = 1;
+            debugger->user_step_tid = tid;
+        }
+        status = debugger->backend->resume(debugger->state, XXDEBUG_RESUME_STEP, debugger->stepover_tid, pass);
+        if (status == XXDEBUG_OK) {
+            debugger->parked_tid = 0;
+            debugger->target = XXDEBUG_TARGET_RUNNING;
+            debugger->last_was_exception = 0;
+        }
+        return status;
+    }
+
+    /* A thread parked on one of our execute breakpoints must first step
+     * past it with the breakpoint lifted, or it would trap again. */
+    if ((debugger->backend->caps & XXDEBUG_CAP_OWN_BREAKPOINTS) == 0 && tid == debugger->parked_tid && debugger->backend->get_regs != NULL &&
+        debugger->backend->get_regs(debugger->state, tid, &regs) == XXDEBUG_OK && regs.pc == debugger->parked_ip) {
+        bp = bp_find_exec(debugger, regs.pc, 1);
+        if (bp == NULL) bp = bp_find_exec(debugger, regs.pc, 0);
+    }
+    if (bp != NULL) {
+        if (bp->pub.type == XXDEBUG_BP_SOFTWARE) {
+            status = sw_lift_address(debugger, bp);
+        } else {
+            bp->pub.enabled = 0;
+            status = hw_apply_thread(debugger, tid);
+            bp->pub.enabled = 1;
+        }
+        if (status != XXDEBUG_OK) return status;
+        debugger->stepover_active = 1;
+        debugger->stepover_tid = tid;
+        debugger->stepover_bp_id = bp->pub.id;
+        debugger->stepover_address = bp->pub.address;
+        debugger->stepover_software = bp->pub.type == XXDEBUG_BP_SOFTWARE;
+        debugger->stepover_then = mode;
+        mode = XXDEBUG_RESUME_STEP;
+    } else if (mode == XXDEBUG_RESUME_STEP) {
+        debugger->user_step_pending = 1;
+        debugger->user_step_tid = tid;
+    }
+    if (bp != NULL && debugger->stepover_then == XXDEBUG_RESUME_STEP) {
+        debugger->user_step_pending = 1;
+        debugger->user_step_tid = tid;
+    }
+    status = debugger->backend->resume(debugger->state, mode, tid, pass);
+    if (status == XXDEBUG_OK) {
+        debugger->parked_tid = 0;
+        debugger->target = XXDEBUG_TARGET_RUNNING;
+        debugger->last_was_exception = 0;
+    }
+    return status;
+}
+
+/* Put back the breakpoint that a completed step-over lifted. */
+static void finish_stepover(xxdebug *debugger)
+{
+    xxdebug_bp_entry *bp;
+
+    debugger->stepover_active = 0;
+    if (debugger->stepover_software) {
+        debugger->stepover_bp_id = 0;
+        for (size_t i = 0; i < debugger->breakpoints.count; ++i) {
+            bp = bp_at(debugger, i);
+            if (!bp->backend_owned && bp->pub.enabled && bp->pub.type == XXDEBUG_BP_SOFTWARE && bp->pub.address == debugger->stepover_address)
+                (void)sw_insert(debugger, bp);
+        }
+        return;
+    }
+    bp = bp_find_id(debugger, debugger->stepover_bp_id, NULL);
+    debugger->stepover_bp_id = 0;
+    if (bp == NULL || !bp->pub.enabled) return;
+    if (bp->pub.type == XXDEBUG_BP_SOFTWARE) sw_insert(debugger, bp);
+    else hw_apply_thread(debugger, debugger->stepover_tid);
+}
+
+xxdebug_status xxdebug_continue(xxdebug *debugger, int pass_exception)
+{
+    if (debugger == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
+    return do_resume(debugger, XXDEBUG_RESUME_CONTINUE, 0, pass_exception);
+}
+
+xxdebug_status xxdebug_step(xxdebug *debugger, uint64_t tid)
+{
+    if (debugger == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
+    return do_resume(debugger, XXDEBUG_RESUME_STEP, tid, 0);
+}
+
+xxdebug_status xxdebug_break(xxdebug *debugger)
+{
+    if (debugger == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (debugger->backend->break_in == NULL) return XXDEBUG_E_UNSUPPORTED;
+    if (debugger->target != XXDEBUG_TARGET_RUNNING) return XXDEBUG_E_STATE;
+    debugger->break_requested = 1;
+    return debugger->backend->break_in(debugger->state);
+}
+
+/* ------------------------------------------------------------------------ */
+/*  Event translation                                                       */
+/* ------------------------------------------------------------------------ */
+
+static void clear_dr6(xxdebug *debugger, uint64_t tid)
+{
+    xxdebug_x86_regs regs;
+
+    if ((debugger->backend->caps & XXDEBUG_CAP_DEBUG_REGS) == 0 || (debugger->backend->caps & XXDEBUG_CAP_OWN_BREAKPOINTS) != 0 || debugger->backend->get_regs == NULL ||
+        debugger->backend->set_regs == NULL)
+        return;
+    if (debugger->backend->get_regs(debugger->state, tid, &regs) != XXDEBUG_OK) return;
+    if (regs.dr[6] == 0) return;
+    regs.dr[6] = 0;
+    debugger->backend->set_regs(debugger->state, tid, &regs);
+}
+
+static void on_process_created(xxdebug *debugger, const xxdebug_event *event)
+{
+    size_t i;
+
+    debugger->pid = event->pid;
+    debugger->mode = event->u.module.mode;
+    xxdebug_note_module(debugger, event->u.module.base, event->u.module.size);
+    for (i = 0; i < debugger->breakpoints.count; ++i) {
+        xxdebug_bp_entry *bp = bp_at(debugger, i);
+        if (!bp->backend_owned && bp->pub.enabled && bp->pub.type == XXDEBUG_BP_SOFTWARE) {
+            sw_insert(debugger, bp);
+        }
+    }
+    hw_apply_all(debugger);
+    if (debugger->break_on_entry && event->u.module.entry != 0) {
+        uint32_t id = 0;
+        const xxdebug_bp_policy policy = {XXDEBUG_BP_HIT_ONESHOT, 1};
+        if (bp_add(debugger, XXDEBUG_BP_SOFTWARE, event->u.module.entry, 1u, XXDEBUG_BPF_TEMPORARY, &policy, XXDEBUG_SW_DEFAULT, 1, &id) == XXDEBUG_OK) {
+            debugger->entry_bp_id = id;
+        }
+    }
+}
+
+/* Account a hit on bp and turn the raw event into its user form. */
+static void report_hit(xxdebug *debugger, xxdebug_bp_entry *bp, xxdebug_event *event)
+{
+    uint32_t id = bp->pub.id;
+
+    if (bp->pub.hit_count != UINT64_MAX) ++bp->pub.hit_count;
+    event->u.breakpoint.id = bp->internal ? 0u : id;
+    event->u.breakpoint.type = bp->pub.type;
+    if (id == debugger->entry_bp_id) {
+        event->kind = XXDEBUG_EVENT_ENTRY_POINT;
+        debugger->entry_bp_id = 0;
+    }
+    if (bp->policy.mode == XXDEBUG_BP_HIT_ONESHOT || (bp->policy.mode == XXDEBUG_BP_HIT_COUNT && bp->pub.hit_count >= bp->policy.count) || bp->internal) {
+        bp_delete(debugger, id);
+    }
+}
+
+/* Returns 1 when the event is reported to the user, 0 when it was consumed
+ * and the target resumed again. */
+static int translate(xxdebug *debugger, xxdebug_event *event)
+{
+    xxdebug_bp_entry *bp;
+    size_t i;
+
+    debugger->current_tid = event->tid;
+    debugger->last_was_exception = 0;
+
+    if ((debugger->backend->caps & XXDEBUG_CAP_OWN_BREAKPOINTS) == 0 &&
+        (event->kind == XXDEBUG_EVENT_BREAKPOINT || event->kind == XXDEBUG_EVENT_SINGLE_STEP || event->kind == XXDEBUG_EVENT_EXCEPTION) &&
+        debugger->backend->get_regs != NULL && debugger->backend->set_regs != NULL) {
+        xxdebug_x86_regs regs;
+        if (debugger->backend->get_regs(debugger->state, event->tid, &regs) == XXDEBUG_OK) {
+            bp = sw_match_event(debugger, event, &regs);
+            if (bp) {
+                event->kind = XXDEBUG_EVENT_BREAKPOINT;
+                event->address = bp->pub.address;
+                memset(&event->u, 0, sizeof(event->u));
+                report_hit(debugger, bp, event);
+                debugger->user_step_pending = 0;
+                return 1;
+            }
+            int recoverable = 1;
+            for (i = 0; i < debugger->breakpoints.count; ++i)
+                if (bp_at(debugger, i)->inserted == 2) recoverable = 0;
+            if (recoverable && sw_stale_trap(debugger, event, &regs)) {
+                xxdebug_status status = debugger->backend->resume(debugger->state, debugger->stepover_active ? XXDEBUG_RESUME_STEP : XXDEBUG_RESUME_CONTINUE,
+                                                                  debugger->stepover_active ? debugger->stepover_tid : event->tid, 0);
+                if (status == XXDEBUG_OK) {
+                    debugger->target = XXDEBUG_TARGET_RUNNING;
+                    return 0;
+                }
+                return 1;
+            }
+            if ((event->reserved & XXDEBUG_EVENT_ORIGIN_X86_ICEBP) &&
+                (event->kind == XXDEBUG_EVENT_BREAKPOINT || (event->kind == XXDEBUG_EVENT_SINGLE_STEP && !(event->u.step.dr6 & UINT64_C(0xE00F))))) {
+                uint8_t byte = 0;
+                size_t done = 0;
+                if (regs.pc && raw_read(debugger, regs.pc - 1, &byte, 1, &done) == XXDEBUG_OK && done == 1 && byte == 0xF1) {
+                    /* Literal ICEBP is an observable trap, not completion of
+                     * our hidden step-over or a stale removed INT3. */
+                    if (debugger->stepover_active && debugger->stepover_tid == event->tid) finish_stepover(debugger);
+                    debugger->user_step_pending = 0;
+                }
+                return 1;
+            }
+        }
+    }
+
+    switch (event->kind) {
+        case XXDEBUG_EVENT_PROCESS_CREATED: on_process_created(debugger, event); return 1;
+
+        case XXDEBUG_EVENT_THREAD_CREATED:
+            if ((debugger->backend->caps & XXDEBUG_CAP_DEBUG_REGS) != 0 && (debugger->backend->caps & XXDEBUG_CAP_OWN_BREAKPOINTS) == 0)
+                hw_apply_thread(debugger, event->tid);
+            return 1;
+
+        case XXDEBUG_EVENT_MODULE_LOADED:
+            if (event->u.module.is_exec) xxdebug_forget_modules(debugger);
+            xxdebug_note_module(debugger, event->u.module.base, event->u.module.size);
+            if (event->u.module.is_exec) {
+                /* The address space was replaced: breakpoints stay listed but
+                 * are no longer in memory. */
+                for (i = 0; i < debugger->breakpoints.count; ++i) {
+                    bp = bp_at(debugger, i);
+                    if (!bp->backend_owned) {
+                        bp->inserted = 0;
+                    }
+                    /* Own-breakpoint backends retire old-image trap records
+                     * before reporting exec; never restore them into the
+                     * replacement image. Keep every public entry disabled. */
+                    if (bp->pub.type == XXDEBUG_BP_SOFTWARE || bp_is_hidden(bp->pub.type)) bp->pub.enabled = 0;
+                }
+                debugger->mode = event->u.module.mode;
+                debugger->stepover_active = 0;
+            }
+            return 1;
+
+        case XXDEBUG_EVENT_PROCESS_EXITED:
+            debugger->target = XXDEBUG_TARGET_EXITED;
+            for (i = 0; i < debugger->breakpoints.count; ++i) bp_at(debugger, i)->inserted = 0;
+            debugger->stepover_active = 0;
+            debugger->user_step_pending = 0;
+            return 1;
+
+        case XXDEBUG_EVENT_BREAKPOINT:
+            if (event->u.breakpoint.id != 0) {
+                /* Backend-owned breakpoint: IP already at the address. */
+                bp = bp_find_id(debugger, event->u.breakpoint.id, NULL);
+                if (bp != NULL) report_hit(debugger, bp, event);
+                debugger->user_step_pending = 0;
+                return 1;
+            }
+            if (debugger->break_requested) {
+                debugger->break_requested = 0;
+                event->kind = XXDEBUG_EVENT_BREAK_IN;
+                return 1;
+            }
+            event->u.breakpoint.type = XXDEBUG_BP_SOFTWARE;
+            return 1; /* a breakpoint compiled into the target */
+
+        case XXDEBUG_EVENT_WATCHPOINT:
+            if ((debugger->backend->caps & XXDEBUG_CAP_OWN_BREAKPOINTS) != 0 && event->u.breakpoint.id != 0) {
+                bp = bp_find_id(debugger, event->u.breakpoint.id, NULL);
+                if (bp != NULL) report_hit(debugger, bp, event);
+            }
+            debugger->user_step_pending = 0;
+            return 1;
+
+        case XXDEBUG_EVENT_SINGLE_STEP: {
+            uint64_t hits = (debugger->backend->caps & XXDEBUG_CAP_OWN_BREAKPOINTS) == 0 ? event->u.step.dr6 & XXDEBUG_DR6_HIT_MASK : 0;
+            int was_stepover = debugger->stepover_active && debugger->stepover_tid == event->tid;
+            int was_user_step = debugger->user_step_pending && debugger->user_step_tid == event->tid;
+
+            if (was_stepover) finish_stepover(debugger);
+            if (hits != 0) {
+                clear_dr6(debugger, event->tid);
+                for (i = 0; i < debugger->breakpoints.count; ++i) {
+                    bp = bp_at(debugger, i);
+                    if (bp->backend_owned || bp->hw_slot < 0 || !bp->pub.enabled || (hits & (UINT64_C(1) << bp->hw_slot)) == 0) continue;
+                    if (bp->pub.type == XXDEBUG_BP_HW_EXECUTE) {
+                        event->kind = XXDEBUG_EVENT_BREAKPOINT;
+                        event->address = bp->pub.address;
+                    } else {
+                        event->kind = XXDEBUG_EVENT_WATCHPOINT;
+                        event->u.breakpoint.data_address = bp->pub.address;
+                        event->u.breakpoint.data_size = bp->pub.size;
+                        event->u.breakpoint.is_write = bp->pub.type == XXDEBUG_BP_HW_WRITE;
+                    }
+                    debugger->user_step_pending = 0;
+                    debugger->stepover_active = 0;
+                    report_hit(debugger, bp, event);
+                    return 1;
+                }
+            }
+            if (event->u.step.dr6 != 0) clear_dr6(debugger, event->tid);
+            if (was_stepover && debugger->stepover_then == XXDEBUG_RESUME_CONTINUE) {
+                debugger->user_step_pending = 0;
+                debugger->target = XXDEBUG_TARGET_STOPPED;
+                if (do_resume(debugger, XXDEBUG_RESUME_CONTINUE, event->tid, 0) == XXDEBUG_OK) {
+                    return 0;
+                }
+                return 1;
+            }
+            if (was_user_step) debugger->user_step_pending = 0;
+            return 1;
+        }
+
+        case XXDEBUG_EVENT_EXCEPTION: debugger->last_was_exception = 1; return 1;
+
+        case XXDEBUG_EVENT_BREAK_IN: debugger->break_requested = 0; return 1;
+
+        default: return 1;
+    }
+}
+
+xxdebug_status xxdebug_wait_event(xxdebug *debugger, xxdebug_event *event, uint32_t timeout_ms)
+{
+    xxdebug_status status;
+
+    if (debugger == NULL || event == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (debugger->target != XXDEBUG_TARGET_RUNNING) return XXDEBUG_E_STATE;
+    for (;;) {
+        memset(event, 0, sizeof(*event));
+        status = debugger->backend->wait_event(debugger->state, event, timeout_ms);
+        if (status != XXDEBUG_OK) return status;
+        debugger->target = XXDEBUG_TARGET_STOPPED;
+        if (translate(debugger, event)) {
+            xxdebug_x86_regs regs;
+            if (event->kind == XXDEBUG_EVENT_PROCESS_EXITED) {
+                debugger->target = XXDEBUG_TARGET_EXITED;
+            } else if ((debugger->backend->caps & XXDEBUG_CAP_OWN_BREAKPOINTS) == 0 &&
+                       (event->kind == XXDEBUG_EVENT_BREAKPOINT || event->kind == XXDEBUG_EVENT_ENTRY_POINT || event->kind == XXDEBUG_EVENT_SINGLE_STEP ||
+                        event->kind == XXDEBUG_EVENT_WATCHPOINT || event->kind == XXDEBUG_EVENT_BREAK_IN) &&
+                       debugger->backend->get_regs != NULL && debugger->backend->get_regs(debugger->state, event->tid, &regs) == XXDEBUG_OK) {
+                debugger->parked_tid = event->tid;
+                debugger->parked_ip = regs.pc;
+            }
+            return XXDEBUG_OK;
+        }
+    }
+}
+
+static xxdebug_action dispatch(xxdebug *debugger, const xxdebug_event *event)
+{
+    const xxdebug_callbacks *cb = &debugger->callbacks;
+    xxdebug_event_fn fn = NULL;
+
+    switch (event->kind) {
+        case XXDEBUG_EVENT_PROCESS_CREATED: fn = cb->on_process_created; break;
+        case XXDEBUG_EVENT_PROCESS_EXITED: fn = cb->on_process_exited; break;
+        case XXDEBUG_EVENT_THREAD_CREATED: fn = cb->on_thread_created; break;
+        case XXDEBUG_EVENT_THREAD_EXITED: fn = cb->on_thread_exited; break;
+        case XXDEBUG_EVENT_MODULE_LOADED: fn = cb->on_module_loaded; break;
+        case XXDEBUG_EVENT_MODULE_UNLOADED: fn = cb->on_module_unloaded; break;
+        case XXDEBUG_EVENT_ENTRY_POINT: fn = cb->on_entry_point; break;
+        case XXDEBUG_EVENT_BREAKPOINT: fn = cb->on_breakpoint; break;
+        case XXDEBUG_EVENT_SINGLE_STEP: fn = cb->on_single_step; break;
+        case XXDEBUG_EVENT_WATCHPOINT: fn = cb->on_watchpoint; break;
+        case XXDEBUG_EVENT_EXCEPTION:
+            if (cb->on_exception == NULL) return XXDEBUG_ACTION_PASS_EXCEPTION;
+            fn = cb->on_exception;
+            break;
+        case XXDEBUG_EVENT_OUTPUT: fn = cb->on_output; break;
+        case XXDEBUG_EVENT_BREAK_IN: fn = cb->on_break_in; break;
+        case XXDEBUG_EVENT_INPUT_REQUIRED: fn = cb->on_input_required; break;
+        default: break;
+    }
+    return fn == NULL ? XXDEBUG_ACTION_CONTINUE : fn(cb->user, debugger, event);
+}
+
+xxdebug_status xxdebug_run(xxdebug *debugger)
+{
+    xxdebug_event event;
+    xxdebug_status status;
+    xxdebug_action action;
+
+    if (debugger == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (!target_live(debugger)) return XXDEBUG_E_STATE;
+    if (debugger->target == XXDEBUG_TARGET_STOPPED) {
+        status = xxdebug_continue(debugger, 0);
+        if (status != XXDEBUG_OK) return status;
+    }
+    for (;;) {
+        status = xxdebug_wait_event(debugger, &event, XXDEBUG_INFINITE);
+        if (status != XXDEBUG_OK) return status;
+        action = dispatch(debugger, &event);
+        if (event.kind == XXDEBUG_EVENT_PROCESS_EXITED) return XXDEBUG_OK;
+        if (debugger->target != XXDEBUG_TARGET_STOPPED) {
+            /* The callback resumed, terminated or detached itself. */
+            if (debugger->target == XXDEBUG_TARGET_RUNNING) continue;
+            return XXDEBUG_OK;
+        }
+        switch (action) {
+            case XXDEBUG_ACTION_STOP: return XXDEBUG_OK;
+            case XXDEBUG_ACTION_STEP: status = xxdebug_step(debugger, event.tid); break;
+            case XXDEBUG_ACTION_PASS_EXCEPTION: status = xxdebug_continue(debugger, 1); break;
+            default: status = xxdebug_continue(debugger, 0); break;
+        }
+        if (status != XXDEBUG_OK) return status;
+    }
+}
+
+/* ------------------------------------------------------------------------ */
+/*  Queries                                                                 */
+/* ------------------------------------------------------------------------ */
+
+int xxdebug_is_running(const xxdebug *debugger)
+{
+    return debugger != NULL && debugger->target == XXDEBUG_TARGET_RUNNING;
+}
+
+int xxdebug_has_exited(const xxdebug *debugger)
+{
+    return debugger != NULL && debugger->target == XXDEBUG_TARGET_EXITED;
+}
+
+uint64_t xxdebug_pid(const xxdebug *debugger)
+{
+    return debugger == NULL ? 0u : debugger->pid;
+}
+
+uint64_t xxdebug_current_thread(const xxdebug *debugger)
+{
+    return debugger == NULL ? 0u : debugger->current_tid;
+}
+
+xxdebug_status xxdebug_list_threads(xxdebug *debugger, uint64_t *tids, size_t capacity, size_t *count)
+{
+    if (debugger == NULL || count == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (!target_created(debugger)) return XXDEBUG_E_STATE;
+    return debugger->backend->list_threads(debugger->state, tids, capacity, count);
+}
+
+xxdebug_status xxdebug_read_memory(xxdebug *debugger, uint64_t address, void *buffer, size_t size, size_t *done)
+{
+    size_t local = 0;
+    size_t i;
+    xxdebug_status status;
+    uint8_t *bytes = (uint8_t *)buffer;
+
+    if (done == NULL) done = &local;
+    *done = 0;
+    if (debugger == NULL || (buffer == NULL && size != 0)) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (!target_created(debugger)) return XXDEBUG_E_STATE;
+    status = raw_read(debugger, address, buffer, size, done);
+    if (*done > size) {
+        *done = 0;
+        return XXDEBUG_E_IO;
+    }
+    for (i = 0; i < debugger->breakpoints.count; ++i) {
+        xxdebug_bp_entry *bp = bp_at(debugger, i);
+        if (!bp->inserted) continue;
+        for (unsigned byte = 0; byte < bp->width; ++byte) {
+            uint64_t location = bp->pub.address + byte;
+            if (location >= address && location - address < *done) bytes[location - address] = bp->saved[byte];
+        }
+    }
+    return status;
+}
+
+xxdebug_status xxdebug_write_memory(xxdebug *debugger, uint64_t address, const void *buffer, size_t size, size_t *done)
+{
+    size_t local = 0;
+    size_t i;
+    uint8_t *copy = NULL;
+    xxdebug_status status;
+
+    if (done == NULL) done = &local;
+    *done = 0;
+    if (debugger == NULL || (buffer == NULL && size != 0)) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (!target_created(debugger)) return XXDEBUG_E_STATE;
+    for (i = 0; i < debugger->breakpoints.count; ++i) {
+        xxdebug_bp_entry *bp = bp_at(debugger, i);
+        if (!bp->inserted || bp->width != 2 || !size) continue;
+        if (address <= bp->pub.address ? bp->pub.address - address >= size : address - bp->pub.address >= bp->width) continue;
+        status = sw_instruction_valid(debugger, bp->pub.address, address, buffer, size);
+        if (status != XXDEBUG_OK) return status;
+    }
+    for (i = 0; i < debugger->breakpoints.count; ++i) {
+        xxdebug_bp_entry *bp = bp_at(debugger, i);
+        if (!bp->inserted) continue;
+        for (unsigned byte = 0; byte < bp->width; ++byte) {
+            uint64_t location = bp->pub.address + byte;
+            if (location < address || location - address >= size) continue;
+            if (copy == NULL) {
+                copy = (uint8_t *)malloc(size);
+                if (copy == NULL) return XXDEBUG_E_OUT_OF_MEMORY;
+                memcpy(copy, buffer, size);
+            }
+            copy[location - address] = bp->patch[byte];
+        }
+    }
+    status = debugger->backend->write_memory(debugger->state, address, copy != NULL ? copy : buffer, size, done);
+    free(copy);
+    if (*done > size) {
+        *done = 0;
+        return XXDEBUG_E_IO;
+    }
+    for (i = 0; i < debugger->moribund_count; ++i) {
+        xxdebug_retired_patch *retired = &debugger->moribund[i];
+        if (!retired->width || !*done) continue;
+        if (address <= retired->address ? retired->address - address < *done : address - retired->address < retired->width) retired->width = 0;
+    }
+    /* Commit saved logical bytes only for the successfully written prefix.
+     * Use the caller's data, not the overlaid patch (including duplicates). */
+    for (i = 0; i < debugger->breakpoints.count; ++i) {
+        xxdebug_bp_entry *bp = bp_at(debugger, i);
+        if (!bp->inserted) continue;
+        for (unsigned byte = 0; byte < bp->width; ++byte) {
+            uint64_t location = bp->pub.address + byte;
+            if (location >= address && location - address < *done) bp->saved[byte] = ((const uint8_t *)buffer)[location - address];
+        }
+    }
+    return status;
+}
+
+xxdebug_status xxdebug_get_regs(xxdebug *debugger, uint64_t tid, xxdebug_x86_regs *regs)
+{
+    if (debugger == NULL || regs == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (!target_created(debugger)) return XXDEBUG_E_STATE;
+    if (debugger->backend->get_regs == NULL) return XXDEBUG_E_UNSUPPORTED;
+    if (tid == 0) tid = debugger->current_tid;
+    return debugger->backend->get_regs(debugger->state, tid, regs);
+}
+
+xxdebug_status xxdebug_set_regs(xxdebug *debugger, uint64_t tid, const xxdebug_x86_regs *regs)
+{
+    if (debugger == NULL || regs == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (!target_created(debugger)) return XXDEBUG_E_STATE;
+    if (debugger->backend->set_regs == NULL) return XXDEBUG_E_UNSUPPORTED;
+    if (tid == 0) tid = debugger->current_tid;
+    return debugger->backend->set_regs(debugger->state, tid, regs);
+}
+
+xxdebug_status xxdebug_get_arm64_regs(xxdebug *debugger, uint64_t tid, xxdebug_arm64_regs *regs)
+{
+    if (debugger == NULL || regs == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (!target_created(debugger)) return XXDEBUG_E_STATE;
+    if (debugger->backend->get_arm64_regs == NULL) return XXDEBUG_E_UNSUPPORTED;
+    if (tid == 0) tid = debugger->current_tid;
+    return debugger->backend->get_arm64_regs(debugger->state, tid, regs);
+}
+
+xxdebug_status xxdebug_set_arm64_regs(xxdebug *debugger, uint64_t tid, const xxdebug_arm64_regs *regs)
+{
+    if (debugger == NULL || regs == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (!target_created(debugger)) return XXDEBUG_E_STATE;
+    if (debugger->backend->set_arm64_regs == NULL) return XXDEBUG_E_UNSUPPORTED;
+    if (regs->mode != XXDEBUG_MODE_ARM64 && regs->mode != XXDEBUG_MODE_ARM64E) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (tid == 0) tid = debugger->current_tid;
+    return debugger->backend->set_arm64_regs(debugger->state, tid, regs);
+}
+
+xxdebug_status xxdebug_get_mode(xxdebug *debugger, uint64_t tid, xxdebug_mode *mode)
+{
+    xxdebug_status status;
+    if (mode != NULL) *mode = XXDEBUG_MODE_UNKNOWN;
+    if (debugger == NULL || mode == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (!target_created(debugger)) return XXDEBUG_E_STATE;
+    if (tid == 0) tid = debugger->current_tid;
+    if (debugger->backend->get_mode != NULL) return debugger->backend->get_mode(debugger->state, tid, mode);
+    if (debugger->backend->get_regs != NULL) {
+        xxdebug_x86_regs regs;
+        status = debugger->backend->get_regs(debugger->state, tid, &regs);
+        if (status == XXDEBUG_OK) {
+            *mode = regs.mode;
+            return XXDEBUG_OK;
+        }
+        if (status != XXDEBUG_E_UNSUPPORTED) return status;
+    }
+    if (debugger->backend->get_arm64_regs != NULL) {
+        xxdebug_arm64_regs regs;
+        status = debugger->backend->get_arm64_regs(debugger->state, tid, &regs);
+        if (status == XXDEBUG_OK) *mode = regs.mode;
+        if (status != XXDEBUG_E_UNSUPPORTED) return status;
+    }
+    if (debugger->backend->get_arm32_regs != NULL) {
+        xxdebug_arm32_regs regs;
+        status = debugger->backend->get_arm32_regs(debugger->state, tid, &regs);
+        if (status == XXDEBUG_OK) *mode = regs.mode;
+        if (status != XXDEBUG_E_UNSUPPORTED) return status;
+    }
+    if (debugger->backend->get_mips_regs != NULL) {
+        xxdebug_mips_regs regs;
+        status = debugger->backend->get_mips_regs(debugger->state, tid, &regs);
+        if (status == XXDEBUG_OK) *mode = regs.mode;
+        if (status != XXDEBUG_E_UNSUPPORTED) return status;
+    }
+    if (debugger->backend->get_mips64_regs != NULL) {
+        xxdebug_mips64_regs regs;
+        status = debugger->backend->get_mips64_regs(debugger->state, tid, &regs);
+        if (status == XXDEBUG_OK) *mode = regs.mode;
+        return status;
+    }
+    return XXDEBUG_E_UNSUPPORTED;
+}
+
+xxdebug_status xxdebug_get_arm32_regs(xxdebug *debugger, uint64_t tid, xxdebug_arm32_regs *regs)
+{
+    if (debugger == NULL || regs == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (!target_created(debugger)) return XXDEBUG_E_STATE;
+    if (debugger->backend->get_arm32_regs == NULL) return XXDEBUG_E_UNSUPPORTED;
+    if (tid == 0) tid = debugger->current_tid;
+    return debugger->backend->get_arm32_regs(debugger->state, tid, regs);
+}
+
+xxdebug_status xxdebug_set_arm32_regs(xxdebug *debugger, uint64_t tid, const xxdebug_arm32_regs *regs)
+{
+    if (debugger == NULL || regs == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (!target_created(debugger)) return XXDEBUG_E_STATE;
+    if (debugger->backend->set_arm32_regs == NULL) return XXDEBUG_E_UNSUPPORTED;
+    if (regs->mode != XXDEBUG_MODE_ARM_A32 && regs->mode != XXDEBUG_MODE_ARM_T32) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (tid == 0) tid = debugger->current_tid;
+    return debugger->backend->set_arm32_regs(debugger->state, tid, regs);
+}
+
+xxdebug_status xxdebug_get_mips_regs(xxdebug *debugger, uint64_t tid, xxdebug_mips_regs *regs)
+{
+    if (!debugger || !regs) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (!target_created(debugger)) return XXDEBUG_E_STATE;
+    if (!debugger->backend->get_mips_regs) return XXDEBUG_E_UNSUPPORTED;
+    if (!tid) tid = debugger->current_tid;
+    return debugger->backend->get_mips_regs(debugger->state, tid, regs);
+}
+
+xxdebug_status xxdebug_set_mips_regs(xxdebug *debugger, uint64_t tid, const xxdebug_mips_regs *regs)
+{
+    if (!debugger || !regs) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (!target_created(debugger)) return XXDEBUG_E_STATE;
+    if (!debugger->backend->set_mips_regs) return XXDEBUG_E_UNSUPPORTED;
+    if (regs->mode != XXDEBUG_MODE_MIPS32 && regs->mode != XXDEBUG_MODE_MIPS32_BE) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (!tid) tid = debugger->current_tid;
+    return debugger->backend->set_mips_regs(debugger->state, tid, regs);
+}
+
+xxdebug_status xxdebug_get_mips64_regs(xxdebug *debugger, uint64_t tid, xxdebug_mips64_regs *regs)
+{
+    if (!debugger || !regs) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (!target_created(debugger)) return XXDEBUG_E_STATE;
+    if (!debugger->backend->get_mips64_regs) return XXDEBUG_E_UNSUPPORTED;
+    if (!tid) tid = debugger->current_tid;
+    return debugger->backend->get_mips64_regs(debugger->state, tid, regs);
+}
+
+xxdebug_status xxdebug_set_mips64_regs(xxdebug *debugger, uint64_t tid, const xxdebug_mips64_regs *regs)
+{
+    if (!debugger || !regs) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (!target_created(debugger)) return XXDEBUG_E_STATE;
+    if (!debugger->backend->set_mips64_regs) return XXDEBUG_E_UNSUPPORTED;
+    if (regs->mode != XXDEBUG_MODE_MIPS64 && regs->mode != XXDEBUG_MODE_MIPS64_BE) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (!tid) tid = debugger->current_tid;
+    return debugger->backend->set_mips64_regs(debugger->state, tid, regs);
+}
+
+/* ------------------------------------------------------------------------ */
+/*  Breakpoint API                                                          */
+/* ------------------------------------------------------------------------ */
+
+xxdebug_status xxdebug_set_breakpoint(xxdebug *debugger, xxdebug_bp_type type, uint64_t address, uint32_t size, xxdebug_bp_flags flags, uint32_t *id)
+{
+    const xxdebug_bp_policy policy = {flags & XXDEBUG_BPF_TEMPORARY ? XXDEBUG_BP_HIT_ONESHOT : XXDEBUG_BP_HIT_ALWAYS, flags & XXDEBUG_BPF_TEMPORARY ? 1u : 0u};
+    return xxdebug_set_breakpoint_with_policy(debugger, type, address, size, flags, &policy, id);
+}
+
+xxdebug_status xxdebug_set_breakpoint_with_policy(xxdebug *debugger, xxdebug_bp_type type, uint64_t address, uint32_t size, xxdebug_bp_flags flags,
+                                                  const xxdebug_bp_policy *policy, uint32_t *id)
+{
+    return xxdebug_set_breakpoint_ex(debugger, type, address, size, flags, policy, XXDEBUG_SW_DEFAULT, id);
+}
+
+xxdebug_status xxdebug_set_breakpoint_ex(xxdebug *debugger, xxdebug_bp_type type, uint64_t address, uint32_t size, xxdebug_bp_flags flags,
+                                         const xxdebug_bp_policy *policy, xxdebug_sw_encoding encoding, uint32_t *id)
+{
+    xxdebug_bp_policy normalized;
+    if (!policy || policy->mode > XXDEBUG_BP_HIT_COUNT || (policy->mode == XXDEBUG_BP_HIT_COUNT && !policy->count) ||
+        ((flags & XXDEBUG_BPF_TEMPORARY) && policy->mode != XXDEBUG_BP_HIT_ONESHOT))
+        return XXDEBUG_E_INVALID_ARGUMENT;
+    normalized = *policy;
+    if (normalized.mode == XXDEBUG_BP_HIT_ALWAYS) normalized.count = 0;
+    else if (normalized.mode == XXDEBUG_BP_HIT_ONESHOT) {
+        normalized.count = 1;
+        flags |= XXDEBUG_BPF_TEMPORARY;
+    }
+    if (debugger == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
+    xxdebug_bp_support support;
+    xxdebug_status status = xxdebug_get_breakpoint_support(debugger, 0, type, &support);
+    if (status != XXDEBUG_OK) return status;
+    if (debugger->target == XXDEBUG_TARGET_RUNNING) return XXDEBUG_E_STATE;
+    return bp_add(debugger, type, address, size, flags, &normalized, encoding, 0, id);
+}
+
+xxdebug_status xxdebug_remove_breakpoint(xxdebug *debugger, uint32_t id)
+{
+    if (debugger == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (debugger->target == XXDEBUG_TARGET_RUNNING) return XXDEBUG_E_STATE;
+    if (id == debugger->entry_bp_id) return XXDEBUG_E_NOT_FOUND;
+    return bp_delete(debugger, id);
+}
+
+xxdebug_status xxdebug_enable_breakpoint(xxdebug *debugger, uint32_t id, int enabled)
+{
+    xxdebug_bp_entry *bp;
+    xxdebug_status status = XXDEBUG_OK;
+
+    if (debugger == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (debugger->target == XXDEBUG_TARGET_RUNNING) return XXDEBUG_E_STATE;
+    bp = bp_find_id(debugger, id, NULL);
+    if (bp == NULL || bp->internal) return XXDEBUG_E_NOT_FOUND;
+    enabled = enabled != 0;
+    if (bp->pub.enabled == enabled) return XXDEBUG_OK;
+    if (enabled) {
+        bp->pub.enabled = 1;
+        status = bp_arm(debugger, bp);
+        if (status != XXDEBUG_OK && !bp->inserted) bp->pub.enabled = 0;
+    } else {
+        status = bp_disarm(debugger, bp);
+        if (status != XXDEBUG_OK) return status;
+        bp->pub.enabled = 0;
+        if (bp->hw_slot >= 0 && !bp->backend_owned) hw_apply_all(debugger);
+    }
+    return status;
+}
+
+xxdebug_status xxdebug_get_breakpoint(const xxdebug *debugger, uint32_t id, xxdebug_breakpoint *breakpoint)
+{
+    size_t i;
+
+    if (debugger == NULL || breakpoint == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
+    for (i = 0; i < debugger->breakpoints.count; ++i) {
+        const xxdebug_bp_entry *bp = XXDEBUG_VEC_AT(&debugger->breakpoints, xxdebug_bp_entry, i);
+        if (bp->pub.id == id && !bp->internal) {
+            *breakpoint = bp->pub;
+            return XXDEBUG_OK;
+        }
+    }
+    return XXDEBUG_E_NOT_FOUND;
+}
+
+xxdebug_status xxdebug_get_breakpoint_policy(const xxdebug *debugger, uint32_t id, xxdebug_bp_policy *policy)
+{
+    if (policy) memset(policy, 0, sizeof(*policy));
+    if (!debugger || !policy) return XXDEBUG_E_INVALID_ARGUMENT;
+    for (size_t i = 0; i < debugger->breakpoints.count; ++i) {
+        const xxdebug_bp_entry *bp = XXDEBUG_VEC_AT(&debugger->breakpoints, xxdebug_bp_entry, i);
+        if (bp->pub.id == id && !bp->internal) {
+            *policy = bp->policy;
+            return XXDEBUG_OK;
+        }
+    }
+    return XXDEBUG_E_NOT_FOUND;
+}
+
+xxdebug_status xxdebug_get_breakpoint_encoding(const xxdebug *debugger, uint32_t id, xxdebug_sw_encoding *encoding)
+{
+    if (encoding) *encoding = XXDEBUG_SW_DEFAULT;
+    if (!debugger || !encoding) return XXDEBUG_E_INVALID_ARGUMENT;
+    for (size_t i = 0; i < debugger->breakpoints.count; ++i) {
+        const xxdebug_bp_entry *bp = XXDEBUG_VEC_AT(&debugger->breakpoints, xxdebug_bp_entry, i);
+        if (bp->pub.id == id && !bp->internal) {
+            *encoding = bp->encoding;
+            return XXDEBUG_OK;
+        }
+    }
+    return XXDEBUG_E_NOT_FOUND;
+}
+
+xxdebug_status xxdebug_list_breakpoints(const xxdebug *debugger, xxdebug_breakpoint *breakpoints, size_t capacity, size_t *count)
+{
+    size_t i;
+    size_t n = 0;
+
+    if (debugger == NULL || count == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
+    for (i = 0; i < debugger->breakpoints.count; ++i) {
+        const xxdebug_bp_entry *bp = XXDEBUG_VEC_AT(&debugger->breakpoints, xxdebug_bp_entry, i);
+        if (bp->internal) continue;
+        if (breakpoints != NULL && n < capacity) breakpoints[n] = bp->pub;
+        ++n;
+    }
+    *count = n;
+    return XXDEBUG_OK;
+}
+
+/* ------------------------------------------------------------------------ */
+/*  Disassembly and extras                                                  */
+/* ------------------------------------------------------------------------ */
+
+xxdebug_status xxdebug_disassemble(xxdebug *debugger, uint64_t address, xxdebug_mode mode, char *text, size_t text_size, uint32_t *length)
+{
+    uint8_t code[16];
+    size_t got = 0;
+    cdisasm_x86_instruction instruction;
+    cdisasm_mode cmode;
+    uint32_t size;
+
+    if (length != NULL) *length = 0;
+    if (text != NULL && text_size != 0) text[0] = '\0';
+    if (debugger == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (mode == XXDEBUG_MODE_UNKNOWN) {
+        xxdebug_mode current_mode = XXDEBUG_MODE_UNKNOWN;
+        xxdebug_status status = xxdebug_get_mode(debugger, 0, &current_mode);
+        mode = debugger->mode;
+        if (status == XXDEBUG_OK && current_mode != XXDEBUG_MODE_UNKNOWN) mode = current_mode;
+        else if (mode == XXDEBUG_MODE_UNKNOWN && status != XXDEBUG_OK) return status;
+        if (mode == XXDEBUG_MODE_UNKNOWN) return XXDEBUG_E_UNSUPPORTED;
+    }
+    if (mode == XXDEBUG_MODE_ARM64 || mode == XXDEBUG_MODE_ARM64E || mode == XXDEBUG_MODE_ARM_A32 || mode == XXDEBUG_MODE_ARM_T32) {
+#if USE_ARCH_ARM
+        cdisasm_arm_instruction arm;
+        uint32_t minimum = mode == XXDEBUG_MODE_ARM_T32 ? 2u : 4u;
+        cdisasm_arm_mode arm_mode = mode == XXDEBUG_MODE_ARM_A32 ? CDISASM_ARM_MODE_A32 : mode == XXDEBUG_MODE_ARM_T32 ? CDISASM_ARM_MODE_T32 : CDISASM_ARM_MODE_A64;
+        if ((address & (minimum - 1u)) != 0) return XXDEBUG_E_INVALID_ARGUMENT;
+        xxdebug_read_memory(debugger, address, code, 4u, &got);
+        if (got < minimum) return XXDEBUG_E_ACCESS;
+        memset(&arm, 0, sizeof(arm));
+        size = cdisasm_arm_decode(CDISASM_ARM_CPU_ANY, arm_mode, code, got, address, NULL, &arm);
+        if (text != NULL && text_size != 0) {
+            if (size != 0) cdisasm_arm_format(&arm, CDISASM_FORMAT_SYNTAX_ARM_CANONICAL, text, text_size);
+            else {
+                static const char bad[] = "(bad)";
+                size_t n = sizeof(bad) < text_size ? sizeof(bad) : text_size;
+                memcpy(text, bad, n);
+                text[n - 1u] = '\0';
+            }
+        }
+        if (length != NULL) *length = size != 0 ? (uint32_t)size : minimum;
+        return XXDEBUG_OK;
+#else
+        return XXDEBUG_E_UNSUPPORTED;
+#endif
+    }
+    if (mode == XXDEBUG_MODE_MIPS32 || mode == XXDEBUG_MODE_MIPS32_BE || mode == XXDEBUG_MODE_MIPS64 || mode == XXDEBUG_MODE_MIPS64_BE) {
+#if USE_ARCH_MIPS
+        cdisasm_mips_instruction mips;
+        cdisasm_mips_decode_flags flags = CDISASM_MIPS_DECODE_FLAGS_NONE_INITIALIZER;
+        if (address & 3u) return XXDEBUG_E_INVALID_ARGUMENT;
+        xxdebug_read_memory(debugger, address, code, 4, &got);
+        if (got < 4) return XXDEBUG_E_ACCESS;
+        if (mode == XXDEBUG_MODE_MIPS32_BE || mode == XXDEBUG_MODE_MIPS64_BE) cdisasm_decode_flags_set_bit(&flags, CDISASM_MIPS_DECODE_BIT_BIG_ENDIAN);
+        if (mode == XXDEBUG_MODE_MIPS64 || mode == XXDEBUG_MODE_MIPS64_BE) cdisasm_decode_flags_set_bit(&flags, CDISASM_MIPS_DECODE_BIT_ISA_64R2);
+        size = cdisasm_mips_decode(mode == XXDEBUG_MODE_MIPS64 || mode == XXDEBUG_MODE_MIPS64_BE ? CDISASM_MIPS_CPU_ANY : CDISASM_MIPS_CPU_24KC,
+                                   mode == XXDEBUG_MODE_MIPS64 || mode == XXDEBUG_MODE_MIPS64_BE ? CDISASM_MIPS_MODE_64 : CDISASM_MIPS_MODE_32, code, got, address,
+                                   &flags, &mips);
+        if (text && text_size) {
+            if (size) cdisasm_mips_format(&mips, CDISASM_FORMAT_SYNTAX_MIPS_CANONICAL, text, text_size);
+            else {
+                const char bad[] = "(bad)";
+                size_t n = sizeof(bad) < text_size ? sizeof(bad) : text_size;
+                memcpy(text, bad, n);
+                text[n - 1] = 0;
+            }
+        }
+        if (length) *length = size ? size : 4;
+        return XXDEBUG_OK;
+#else
+        return XXDEBUG_E_UNSUPPORTED;
+#endif
+    }
+    if (mode != XXDEBUG_MODE_X86_16 && mode != XXDEBUG_MODE_X86_32 && mode != XXDEBUG_MODE_X86_64) return XXDEBUG_E_UNSUPPORTED;
+    cmode = mode == XXDEBUG_MODE_X86_16 ? CDISASM_X86_MODE_16 : mode == XXDEBUG_MODE_X86_32 ? CDISASM_X86_MODE_32 : CDISASM_X86_MODE_64;
+    xxdebug_read_memory(debugger, address, code, sizeof(code), &got);
+    if (got == 0) return XXDEBUG_E_ACCESS;
+    memset(&instruction, 0, sizeof(instruction));
+    {
+        cdisasm_x86_decode_flags flags;
+        int have_flags = cdisasm_x86_cpu_decode_flag_mask(CDISASM_CPU_X86, cmode, &flags) == CDISASM_STATUS_OK;
+        size = cdisasm_x86_decode(CDISASM_CPU_X86, cmode, code, got, address, have_flags ? &flags : NULL, &instruction);
+    }
+    if (size == 0 && got >= 4 && code[0] == 0xF3 && code[1] == 0x0F && code[2] == 0x1E && (code[3] == 0xFA || code[3] == 0xFB)) {
+        /* CET markers are not in the decoder's tables. */
+        if (text != NULL && text_size != 0) {
+            const char *name = code[3] == 0xFA ? "endbr64" : "endbr32";
+            size_t n = strlen(name) + 1u;
+            if (n > text_size) n = text_size;
+            memcpy(text, name, n - 1u);
+            text[n - 1u] = '\0';
+        }
+        if (length != NULL) *length = 4;
+        return XXDEBUG_OK;
+    }
+    if (size == 0) {
+        if (text != NULL && text_size != 0) {
+            static const char bad[] = "(bad)";
+            size_t n = sizeof(bad) < text_size ? sizeof(bad) : text_size;
+            memcpy(text, bad, n);
+            text[n - 1] = '\0';
+        }
+        if (length != NULL) *length = 1;
+        return XXDEBUG_OK;
+    }
+    if (text != NULL && text_size != 0) {
+        cdisasm_x86_format_mode(&instruction, cmode, CDISASM_FORMAT_SYNTAX_X86_INTEL, text, text_size);
+    }
+    if (length != NULL) *length = size;
+    return XXDEBUG_OK;
+}
+
+/* ------------------------------------------------------------------------ */
+/*  Signature search                                                        */
+/* ------------------------------------------------------------------------ */
+
+#define XXDEBUG_SIG_MAX 256u
+#define XXDEBUG_SIG_WINDOW (1u << 20) /* 1 MiB read window */
+
+static int sig_nibble(char c, unsigned *value, unsigned *mask)
+{
+    if (c >= '0' && c <= '9') {
+        *value = (unsigned)(c - '0');
+        *mask = 0xFu;
+        return 1;
+    }
+    if (c >= 'a' && c <= 'f') {
+        *value = (unsigned)(c - 'a' + 10);
+        *mask = 0xFu;
+        return 1;
+    }
+    if (c >= 'A' && c <= 'F') {
+        *value = (unsigned)(c - 'A' + 10);
+        *mask = 0xFu;
+        return 1;
+    }
+    if (c == '?' || c == '*') {
+        *value = 0u;
+        *mask = 0u;
+        return 1;
+    }
+    return 0;
+}
+
+/* Parse "48 8B ?? C3" / "488B??C3" / "4?" into value and mask bytes. */
+static int sig_parse(const char *sig, uint8_t *val, uint8_t *msk, size_t *len)
+{
+    size_t n = 0;
+    while (*sig) {
+        unsigned hv, hm, lv, lm;
+        while (*sig == ' ' || *sig == '\t') ++sig;
+        if (!*sig) break;
+        if (!sig_nibble(*sig++, &hv, &hm)) return 0;
+        if (*sig == ' ' || *sig == '\t' || *sig == '\0') {
+            /* a lone nibble token means a whole wildcard byte only for '?' */
+            return 0; /* require byte pairs, keeps parsing unambiguous */
+        }
+        if (!sig_nibble(*sig++, &lv, &lm)) return 0;
+        if (n >= XXDEBUG_SIG_MAX) return 0;
+        val[n] = (uint8_t)((hv << 4) | lv);
+        msk[n] = (uint8_t)((hm << 4) | lm);
+        ++n;
+    }
+    *len = n;
+    return n != 0;
+}
+
+static int sig_match(const uint8_t *p, const uint8_t *val, const uint8_t *msk, size_t len)
+{
+    size_t i;
+    for (i = 0; i < len; ++i)
+        if (((p[i] ^ val[i]) & msk[i]) != 0) return 0;
+    return 1;
+}
+
+/* Search one buffer; returns the match offset or -1. Anchors on the longest
+ * fully-fixed run via xxfclib's SIMD byte search, then verifies the mask. */
+static int64_t sig_search_buffer(const uint8_t *buf, size_t n, const uint8_t *val, const uint8_t *msk, size_t len, size_t aoff, size_t alen)
+{
+    if (n < len) return -1;
+    if (alen == 0) {
+        /* No fixed byte to anchor on: verify every position. */
+        size_t i;
+        for (i = 0; i + len <= n; ++i)
+            if (sig_match(buf + i, val, msk, len)) return (int64_t)i;
+        return -1;
+    }
+    {
+        size_t pos = 0;
+        for (;;) {
+            int64_t rel = xx_data_find_bytes(buf, n, pos, val + aoff, alen, NULL);
+            int64_t cand;
+            if (rel < 0) return -1;
+            cand = rel - (int64_t)aoff;
+            if (cand >= 0 && (size_t)cand + len <= n && sig_match(buf + cand, val, msk, len)) {
+                return cand;
+            }
+            pos = (size_t)rel + 1;
+            if (pos + len > n + aoff) return -1;
+        }
+    }
+}
+
+xxdebug_status xxdebug_find_signature(xxdebug *debugger, uint64_t start, uint64_t size, const char *signature, uint64_t *found_address)
+{
+    uint8_t val[XXDEBUG_SIG_MAX], msk[XXDEBUG_SIG_MAX];
+    size_t len = 0, aoff = 0, alen = 0, best = 0, run = 0, i;
+    uint8_t *buf;
+    uint64_t cur, endp;
+
+    if (found_address == NULL || debugger == NULL || signature == NULL || size == 0) {
+        return XXDEBUG_E_INVALID_ARGUMENT;
+    }
+    if (!target_created(debugger)) return XXDEBUG_E_STATE;
+    if (!sig_parse(signature, val, msk, &len)) return XXDEBUG_E_INVALID_ARGUMENT;
+
+    /* Longest run of fully-fixed bytes = the SIMD anchor. */
+    for (i = 0; i < len; ++i) {
+        if (msk[i] == 0xFF) {
+            if (++run > best) {
+                best = run;
+                aoff = i + 1 - run;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    alen = best;
+
+    buf = (uint8_t *)malloc(XXDEBUG_SIG_WINDOW);
+    if (buf == NULL) return XXDEBUG_E_OUT_OF_MEMORY;
+
+    cur = start;
+    endp = (size > UINT64_MAX - start) ? UINT64_MAX : start + size;
+    while (cur < endp && (endp - cur) >= (uint64_t)len) {
+        size_t want = (endp - cur) > XXDEBUG_SIG_WINDOW ? XXDEBUG_SIG_WINDOW : (size_t)(endp - cur);
+        size_t got = 0;
+        int64_t hit;
+
+        xxdebug_read_memory(debugger, cur, buf, want, &got);
+        if (got == 0) {
+            cur += 0x1000u; /* unreadable page: skip it */
+            continue;
+        }
+        hit = sig_search_buffer(buf, got, val, msk, len, aoff, alen);
+        if (hit >= 0) {
+            *found_address = cur + (uint64_t)hit;
+            free(buf);
+            return XXDEBUG_OK;
+        }
+        if (got == want) {
+            /* Overlap by len-1 so a match spanning windows is not missed. */
+            cur += (want > len - 1) ? (uint64_t)(want - (len - 1)) : want;
+        } else {
+            cur += got; /* short read: a hole follows */
+        }
+    }
+    free(buf);
+    return XXDEBUG_E_NOT_FOUND;
+}
+
+xxdebug_status xxdebug_send_input(xxdebug *debugger, const void *bytes, size_t size)
+{
+    if (debugger == NULL || (bytes == NULL && size != 0)) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (debugger->backend->send_input == NULL) return XXDEBUG_E_UNSUPPORTED;
+    return debugger->backend->send_input(debugger->state, bytes, size);
+}
+
+#ifdef XXDEBUG_HAVE_EMUL
+extern xxdebug_status xxdebug_emul_post_window_message(void *, uint64_t, uint32_t, uint64_t, uint64_t);
+extern xxdebug_status xxdebug_emul_set_windows_native_dlls(void *, const char *const *, size_t);
+extern xxdebug_status xxdebug_emul_set_windows_activation_context(void *, int);
+#endif
+xxdebug_status xxdebug_set_windows_native_dlls(xxdebug *debugger, const char *const *names, size_t count)
+{
+    if (!debugger || (count && !names)) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (debugger->target != XXDEBUG_TARGET_NONE) return XXDEBUG_E_STATE;
+#ifdef XXDEBUG_HAVE_EMUL
+    if (debugger->backend == xxdebug_backend_emul()) return xxdebug_emul_set_windows_native_dlls(debugger->state, names, count);
+#else
+    (void)names;
+    (void)count;
+#endif
+    return XXDEBUG_E_UNSUPPORTED;
+}
+xxdebug_status xxdebug_set_windows_activation_context(xxdebug *debugger, int enabled)
+{
+    if (!debugger || (enabled != 0 && enabled != 1)) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (debugger->target != XXDEBUG_TARGET_NONE) return XXDEBUG_E_STATE;
+#ifdef XXDEBUG_HAVE_EMUL
+    if (debugger->backend == xxdebug_backend_emul()) return xxdebug_emul_set_windows_activation_context(debugger->state, enabled);
+#else
+    (void)enabled;
+#endif
+    return XXDEBUG_E_UNSUPPORTED;
+}
+xxdebug_status xxdebug_windows_post_message(xxdebug *debugger, uint64_t window, uint32_t message, uint64_t wparam, uint64_t lparam)
+{
+    if (!debugger) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (xxdebug_is_running(debugger) || xxdebug_has_exited(debugger)) return XXDEBUG_E_STATE;
+#ifdef XXDEBUG_HAVE_EMUL
+    if (debugger->backend == xxdebug_backend_emul()) return xxdebug_emul_post_window_message(debugger->state, window, message, wparam, lparam);
+#else
+    (void)window;
+    (void)message;
+    (void)wparam;
+    (void)lparam;
+#endif
+    return XXDEBUG_E_UNSUPPORTED;
+}
+
+/* ------------------------------------------------------------------------ */
+/*  Export-based symbol naming (shared by every engine)                     */
+/*                                                                          */
+/*  The core records loaded modules from the events each backend emits, and */
+/*  names an address by parsing the PE export table of the module that      */
+/*  contains it - reading the target through xxdebug_read_memory, so the same */
+/*  code serves the Windows, Linux and emulator engines. Parsed export      */
+/*  tables are cached per module so a whole-image IAT scan stays cheap.     */
+/* ------------------------------------------------------------------------ */
+
+typedef struct {
+    uint64_t base;
+    uint32_t exp_rva, exp_size, nfunc, nnames;
+    uint32_t *func;  /* AddressOfFunctions   (RVA[])  */
+    uint32_t *names; /* AddressOfNames       (RVA[])  */
+    uint16_t *ords;  /* AddressOfNameOrdinals (u16[]) */
+    int valid;       /* 1 built ok, -1 no exports / failed */
+} sym_table;
+
+#define SYM_MAX_EXPORTS 0x10000u
+
+static int sym_rd(xxdebug *d, uint64_t a, void *buf, size_t n)
+{
+    size_t done = 0;
+    return xxdebug_read_memory(d, a, buf, n, &done) == XXDEBUG_OK && done == n;
+}
+static int sym_rd32(xxdebug *d, uint64_t a, uint32_t *v)
+{
+    uint8_t b[4];
+    if (!sym_rd(d, a, b, 4)) return 0;
+    *v = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+    return 1;
+}
+
+static xxdebug_module *mod_at(xxdebug *d, size_t i)
+{
+    return XXDEBUG_VEC_AT(&d->modules, xxdebug_module, i);
+}
+
+/* SizeOfImage of the module at base, read from its PE header. */
+static uint64_t sym_image_size(xxdebug *d, uint64_t base)
+{
+    uint32_t lfanew, soi;
+    uint8_t mz[2];
+    if (!sym_rd(d, base, mz, 2) || mz[0] != 'M' || mz[1] != 'Z') return 0;
+    if (!sym_rd32(d, base + 0x3c, &lfanew)) return 0;
+    if (!sym_rd32(d, base + lfanew + 24 + 56, &soi)) return 0;
+    return soi;
+}
+
+static void sym_free_tables(xxdebug *d)
+{
+    sym_table *t = (sym_table *)d->sym_tables;
+    int i;
+    for (i = 0; i < d->sym_table_count; ++i) {
+        free(t[i].func);
+        free(t[i].names);
+        free(t[i].ords);
+    }
+    free(d->sym_tables);
+    d->sym_tables = NULL;
+    d->sym_table_count = 0;
+}
+
+/* Build (or fetch cached) the export table of the module at base. */
+static sym_table *sym_get_table(xxdebug *d, uint64_t base)
+{
+    sym_table *t = (sym_table *)d->sym_tables;
+    uint32_t lfanew, dirbase, magic, nfunc, nnames, af, an, ao;
+    uint8_t mz[2];
+    int i;
+
+    for (i = 0; i < d->sym_table_count; ++i)
+        if (t[i].base == base) return t[i].valid ? &t[i] : NULL;
+
+    /* Append a fresh (invalid) slot. */
+    {
+        sym_table *grown = (sym_table *)realloc(d->sym_tables, (size_t)(d->sym_table_count + 1) * sizeof(sym_table));
+        if (grown == NULL) return NULL;
+        d->sym_tables = grown;
+        t = grown;
+    }
+    {
+        sym_table *e = &t[d->sym_table_count++];
+        memset(e, 0, sizeof(*e));
+        e->base = base;
+        e->valid = -1;
+
+        if (!sym_rd(d, base, mz, 2) || mz[0] != 'M' || mz[1] != 'Z') return NULL;
+        if (!sym_rd32(d, base + 0x3c, &lfanew)) return NULL;
+        {
+            uint8_t sig[4];
+            if (!sym_rd(d, base + lfanew, sig, 4) || sig[0] != 'P' || sig[1] != 'E') return NULL;
+        }
+        {
+            uint8_t m[2];
+            if (!sym_rd(d, base + lfanew + 24, m, 2)) return NULL;
+            magic = (uint32_t)m[0] | ((uint32_t)m[1] << 8);
+        }
+        dirbase = lfanew + 24 + (magic == 0x20b ? 112u : 96u);
+        if (!sym_rd32(d, base + dirbase, &e->exp_rva) || !sym_rd32(d, base + dirbase + 4, &e->exp_size)) return NULL;
+        if (e->exp_rva == 0) return NULL;
+        if (!sym_rd32(d, base + e->exp_rva + 20, &nfunc) || !sym_rd32(d, base + e->exp_rva + 24, &nnames) || !sym_rd32(d, base + e->exp_rva + 28, &af) ||
+            !sym_rd32(d, base + e->exp_rva + 32, &an) || !sym_rd32(d, base + e->exp_rva + 36, &ao))
+            return NULL;
+        if (nfunc > SYM_MAX_EXPORTS || nnames > SYM_MAX_EXPORTS) return NULL;
+        e->nfunc = nfunc;
+        e->nnames = nnames;
+        e->func = (uint32_t *)malloc((nfunc ? nfunc : 1) * 4);
+        e->names = (uint32_t *)malloc((nnames ? nnames : 1) * 4);
+        e->ords = (uint16_t *)malloc((nnames ? nnames : 1) * 2);
+        if (!e->func || !e->names || !e->ords) return NULL;
+        if ((nfunc && !sym_rd(d, base + af, e->func, nfunc * 4)) || (nnames && !sym_rd(d, base + an, e->names, nnames * 4)) ||
+            (nnames && !sym_rd(d, base + ao, e->ords, nnames * 2)))
+            return NULL;
+        e->valid = 1;
+        return e;
+    }
+}
+
+/* Name the address by finding its module and matching an export exactly. */
+static const char *sym_resolve(xxdebug *d, uint64_t address)
+{
+    size_t i;
+    for (i = 0; i < d->modules.count; ++i) {
+        xxdebug_module *m = mod_at(d, i);
+        sym_table *t;
+        uint32_t rva, fi, k;
+
+        if (m->size == 0) m->size = sym_image_size(d, m->base);
+        if (m->size == 0 || address < m->base || address >= m->base + m->size) continue;
+        t = sym_get_table(d, m->base);
+        if (t == NULL) continue;
+        rva = (uint32_t)(address - m->base);
+        for (fi = 0; fi < t->nfunc; ++fi) {
+            if (t->func[fi] != rva) continue;
+            /* Forwarded exports point back into the export section. */
+            if (rva >= t->exp_rva && rva < t->exp_rva + t->exp_size) return NULL;
+            for (k = 0; k < t->nnames; ++k) {
+                if (t->ords[k] != fi) continue;
+                if (sym_rd(d, m->base + t->names[k], d->sym_name, sizeof(d->sym_name) - 1)) {
+                    d->sym_name[sizeof(d->sym_name) - 1] = '\0';
+                    return d->sym_name;
+                }
+                return NULL;
+            }
+            return NULL; /* exported by ordinal only */
+        }
+    }
+    return NULL;
+}
+
+static void xxdebug_note_module(xxdebug *d, uint64_t base, uint64_t size)
+{
+    size_t i;
+    xxdebug_module *m;
+    if (base == 0) return;
+    for (i = 0; i < d->modules.count; ++i) {
+        m = mod_at(d, i);
+        if (m->base == base) {
+            if (size) m->size = size;
+            return;
+        }
+    }
+    m = (xxdebug_module *)xxdebug_vec_push(&d->modules);
+    if (m != NULL) {
+        m->base = base;
+        m->size = size;
+    }
+}
+
+static void xxdebug_forget_modules(xxdebug *d)
+{
+    d->modules.count = 0;
+    sym_free_tables(d);
+}
+
+const char *xxdebug_symbol_qualified_name(xxdebug *debugger, uint64_t address)
+{
+    const char *name;
+    if (debugger == NULL) return NULL;
+    if (debugger->backend->symbol_name != NULL) {
+        name = debugger->backend->symbol_name(debugger->state, address);
+        if (name != NULL) return name;
+    }
+    return sym_resolve(debugger, address);
+}
+
+const char *xxdebug_symbol_name(xxdebug *debugger, uint64_t address)
+{
+    const char *name = xxdebug_symbol_qualified_name(debugger, address);
+    const char *separator = name ? strrchr(name, '!') : NULL;
+    return separator && separator[1] ? separator + 1 : name;
+}
+
+const char *xxdebug_status_string(xxdebug_status status)
+{
+    switch (status) {
+        case XXDEBUG_OK: return "ok";
+        case XXDEBUG_E_INVALID_ARGUMENT: return "invalid argument";
+        case XXDEBUG_E_UNSUPPORTED: return "unsupported";
+        case XXDEBUG_E_NOT_FOUND: return "not found";
+        case XXDEBUG_E_OUT_OF_MEMORY: return "out of memory";
+        case XXDEBUG_E_IO: return "I/O error";
+        case XXDEBUG_E_STATE: return "invalid target state";
+        case XXDEBUG_E_TIMEOUT: return "timeout";
+        case XXDEBUG_E_ACCESS: return "memory not accessible";
+        case XXDEBUG_E_OS: return "operating system error";
+        case XXDEBUG_E_EXISTS: return "already exists";
+        case XXDEBUG_E_NO_RESOURCES: return "no free resources";
+        case XXDEBUG_E_BAD_IMAGE: return "bad executable image";
+        default: return "unknown error";
+    }
+}
+
+const char *xxdebug_event_name(xxdebug_event_kind kind)
+{
+    switch (kind) {
+        case XXDEBUG_EVENT_PROCESS_CREATED: return "process-created";
+        case XXDEBUG_EVENT_PROCESS_EXITED: return "process-exited";
+        case XXDEBUG_EVENT_THREAD_CREATED: return "thread-created";
+        case XXDEBUG_EVENT_THREAD_EXITED: return "thread-exited";
+        case XXDEBUG_EVENT_MODULE_LOADED: return "module-loaded";
+        case XXDEBUG_EVENT_MODULE_UNLOADED: return "module-unloaded";
+        case XXDEBUG_EVENT_ENTRY_POINT: return "entry-point";
+        case XXDEBUG_EVENT_BREAKPOINT: return "breakpoint";
+        case XXDEBUG_EVENT_SINGLE_STEP: return "single-step";
+        case XXDEBUG_EVENT_WATCHPOINT: return "watchpoint";
+        case XXDEBUG_EVENT_EXCEPTION: return "exception";
+        case XXDEBUG_EVENT_OUTPUT: return "output";
+        case XXDEBUG_EVENT_BREAK_IN: return "break-in";
+        case XXDEBUG_EVENT_INPUT_REQUIRED: return "input-required";
+        default: return "none";
+    }
+}
+
+const char *xxdebug_exception_name(xxdebug_exception code)
+{
+    switch (code) {
+        case XXDEBUG_EXC_ACCESS_VIOLATION: return "access violation";
+        case XXDEBUG_EXC_ILLEGAL_INSTRUCTION: return "illegal instruction";
+        case XXDEBUG_EXC_DIVIDE_BY_ZERO: return "divide by zero";
+        case XXDEBUG_EXC_PRIVILEGED: return "privileged instruction";
+        case XXDEBUG_EXC_STACK_OVERFLOW: return "stack overflow";
+        case XXDEBUG_EXC_FLOATING_POINT: return "floating point";
+        case XXDEBUG_EXC_BREAKPOINT: return "breakpoint";
+        case XXDEBUG_EXC_SIGNAL: return "signal";
+        case XXDEBUG_EXC_ABORT: return "abort";
+        default: return "exception";
+    }
+}
