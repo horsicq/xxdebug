@@ -10,7 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#if !defined(_WIN32)
+#if defined(__linux__)
 #  include <fcntl.h>
 #  include <unistd.h>
 #endif
@@ -69,7 +69,7 @@ int main(void) {
     }
 
     /* Borrowed handle: the device must not close the caller's handle. */
-#if !defined(_WIN32)
+#if defined(__linux__)
     {
         int fd = open("/proc/self/mem", O_RDWR);
         if (fd < 0) fd = open("/proc/self/mem", O_RDONLY);

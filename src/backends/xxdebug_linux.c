@@ -403,13 +403,15 @@ static xxdebug_status lx_launch(void *state, const xxdebug_launch_options *opts)
 static xxdebug_status lx_attach(void *state, uint64_t pid64)
 {
     lx_state *st = (lx_state *)state;
-    pid_t pid = (pid_t)pid64;
+    pid_t pid;
     char path[64];
     DIR *dir;
     struct dirent *entry;
     int progress = 1;
 
+    if (pid64 == 0 || pid64 > INT_MAX) return XXDEBUG_E_INVALID_ARGUMENT;
     if (st->pid != 0 && !st->exited) return XXDEBUG_E_STATE;
+    pid = (pid_t)pid64;
     lx_reset(st);
     st->pid = pid;
     st->attached = 1;

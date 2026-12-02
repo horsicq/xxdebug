@@ -408,6 +408,7 @@ static xxdebug_status win_attach(void *state, uint64_t pid)
 {
     win_state *st = (win_state *)state;
 
+    if (pid == 0 || pid > MAXDWORD) return XXDEBUG_E_INVALID_ARGUMENT;
     if (st->pid != 0 && !st->exited) return XXDEBUG_E_STATE;
     win_reset(st);
     if (!DebugActiveProcess((DWORD)pid)) return os_fail(st);

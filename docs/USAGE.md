@@ -188,7 +188,10 @@ selectors, and also `pc` (the linear address of the next instruction) and
   never modify guest memory:
   - execute breakpoints are address checks before each instruction;
   - watchpoints use a memory-access hook;
-  - a guest `INT3` is reported as a breakpoint.
+  - a guest `INT3` produces a breakpoint event when xxemul returns the trap
+    to the debugger. Its DOS interrupt handling and Windows exception dispatch
+    can consume the trap first. This affects the COM, MZ, PE32 and PE64 test
+    fixtures.
 
   `XXDEBUG_BP_HIDDEN` explicitly requests a host-side execution-address check
   without code patches, guest debug-register changes, or injected guest traps.

@@ -20,12 +20,14 @@
 #if defined(_WIN32)
 #  include <windows.h>
 #else
-#  include <elf.h>
 #  include <pthread.h>
 #  include <signal.h>
 #  include <sys/wait.h>
 #  include <time.h>
 #  include <unistd.h>
+#endif
+#if defined(__linux__)
+#  include <elf.h>
 #endif
 
 #define WAIT_MS 20000u
@@ -119,6 +121,16 @@ static uint64_t read_uint(xxdebug *d, uint64_t address, uint32_t size)
     xxdebug_read_memory(d, address, bytes, size, &done);
     for (i = 0; i < size; ++i) value |= (uint64_t)bytes[i] << (8 * i);
     return value;
+}
+
+static uint64_t current_pc(const xxdebug_backend *backend, xxdebug *d)
+{
+    if (backend == xxdebug_backend_macos()) {
+        xxdebug_arm64_regs regs;
+        return xxdebug_get_arm64_regs(d, 0, &regs) == XXDEBUG_OK ? regs.pc : 0;
+    }
+    xxdebug_x86_regs regs;
+    return xxdebug_get_regs(d, 0, &regs) == XXDEBUG_OK ? regs.pc : 0;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -375,7 +387,6 @@ static void test_fault(const xxdebug_backend *backend, const char *path)
     printf("[%s] access violation\n", backend->name);
     memset(&opts, 0, sizeof(opts));
     opts.path = path;
-    opts.flags = XXDEBUG_LAUNCH_CAPTURE_OUTPUT;
     CHECK_OK(xxdebug_create(backend, NULL, &d));
     CHECK_OK(xxdebug_launch(d, &opts));
     CHECK_OK(next_event(d, &ev, NULL));
@@ -431,7 +442,6 @@ static void test_break_in(const xxdebug_backend *backend, const char *path)
     xxdebug *d = NULL;
     xxdebug_launch_options opts;
     xxdebug_event ev;
-    xxdebug_x86_regs regs;
     int started = 0;
 #if defined(_WIN32)
     HANDLE thread = NULL;
@@ -456,7 +466,7 @@ static void test_break_in(const xxdebug_backend *backend, const char *path)
     started = 1;
     CHECK_OK(next_event(d, &ev, NULL));
     CHECK(ev.kind == XXDEBUG_EVENT_BREAK_IN);
-    CHECK_OK(xxdebug_get_regs(d, 0, &regs));
+    CHECK(current_pc(backend, d) != 0);
     CHECK_OK(xxdebug_terminate(d, 3));
     CHECK_OK(next_event(d, &ev, NULL));
     CHECK(ev.kind == XXDEBUG_EVENT_PROCESS_EXITED);
@@ -476,7 +486,7 @@ done:
 /*  Native: threads with a breakpoint every thread runs into               */
 /* ------------------------------------------------------------------------ */
 
-#if !defined(_WIN32)
+#if defined(__linux__)
 /* Symbol value from the file's ELF symbol table (0 when missing). */
 static uint64_t elf_symbol(const char *path, const char *name, int *pie)
 {
@@ -539,8 +549,7 @@ static uint64_t elf_symbol(const char *path, const char *name, int *pie)
     free(data);
     return result;
 }
-#endif
-
+#elif defined(_WIN32)
 /* Address of an exported function in the loaded PE image. */
 static uint64_t pe_export(xxdebug *d, uint64_t base, const char *name)
 {
@@ -568,7 +577,9 @@ static uint64_t pe_export(xxdebug *d, uint64_t base, const char *name)
     }
     return 0;
 }
+#endif
 
+#if defined(_WIN32) || defined(__linux__)
 typedef struct threads_ctx {
     uint32_t bp;
     int hits;
@@ -665,16 +676,26 @@ static void test_threads(const xxdebug_backend *backend, const char *path)
 done:
     xxdebug_destroy(d);
 }
+#endif
 
 /* ------------------------------------------------------------------------ */
 /*  Native: attach / detach                                                 */
 /* ------------------------------------------------------------------------ */
 
+static void test_invalid_attach(const xxdebug_backend *backend)
+{
+    xxdebug *d = NULL;
+    CHECK_OK(xxdebug_create(backend, NULL, &d));
+    /* A 32-bit cast would turn this ID into zero on every native platform. */
+    CHECK(xxdebug_attach(d, UINT64_C(0x100000000)) == XXDEBUG_E_INVALID_ARGUMENT);
+done:
+    xxdebug_destroy(d);
+}
+
 static void test_attach(const xxdebug_backend *backend, const char *path)
 {
     xxdebug *d = NULL;
     xxdebug_event ev;
-    xxdebug_x86_regs regs;
     uint64_t pid = 0;
 #if defined(_WIN32)
     STARTUPINFOA si;
@@ -707,8 +728,7 @@ static void test_attach(const xxdebug_backend *backend, const char *path)
     CHECK_OK(next_event(d, &ev, NULL));
     CHECK(ev.kind == XXDEBUG_EVENT_PROCESS_CREATED);
     CHECK(ev.pid == pid);
-    CHECK_OK(xxdebug_get_regs(d, 0, &regs));
-    CHECK(regs.pc != 0);
+    CHECK(current_pc(backend, d) != 0);
     CHECK_OK(xxdebug_detach(d));
     CHECK(!xxdebug_is_running(d));
     /* Attach again and destroy while it runs: it must be detached, not
@@ -792,6 +812,7 @@ int main(int argc, char **argv)
     if (native != NULL) {
         scenario sc[2];
         size_t count = 0;
+        test_invalid_attach(native);
 #if defined(_WIN32)
 #  if defined(_WIN64)
         sc[count++] = emul_scenarios[3];      /* PE64 */
@@ -800,10 +821,10 @@ int main(int argc, char **argv)
          * XXDEBUG_TEST_NO_PE32 where 32-bit processes cannot run. */
         if (getenv("XXDEBUG_TEST_NO_PE32") == NULL)
             sc[count++] = emul_scenarios[2];
-#elif defined(__x86_64__)
+#elif defined(__linux__) && defined(__x86_64__)
         sc[count++] = emul_scenarios[5];      /* ELF64 */
         sc[count++] = emul_scenarios[4];      /* ELF32 */
-#else
+#elif defined(__linux__) && defined(__i386__)
         sc[count++] = emul_scenarios[4];      /* ELF32 */
 #endif
         for (i = 0; i < count; ++i) {
@@ -812,7 +833,9 @@ int main(int argc, char **argv)
             run_scenario(native, &sc[i], XXDEBUG_BP_HW_EXECUTE);
         }
         if (argc >= 5) {
+#if defined(_WIN32) || defined(__linux__)
             test_threads(native, argv[2]);
+#endif
             test_break_in(native, argv[3]);
             test_fault(native, argv[4]);
             test_attach(native, argv[3]);

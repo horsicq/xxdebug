@@ -41,6 +41,19 @@ typedef struct xxdebug_retired_patch {
     uint8_t saved[2], patch[2], width;
 } xxdebug_retired_patch;
 
+typedef struct {
+    uint32_t exp_rva, exp_size, nfunc, nnames;
+    uint32_t *func;  /* AddressOfFunctions */
+    uint32_t *names; /* AddressOfNames */
+    uint16_t *ords;  /* AddressOfNameOrdinals */
+} sym_table;
+
+typedef struct {
+    uint64_t base, size;
+    int exports_checked;
+    sym_table exports;
+} xxdebug_module;
+
 struct xxdebug {
     const xxdebug_backend *backend;
     void *state;
@@ -76,20 +89,13 @@ struct xxdebug {
     xxdebug_retired_patch moribund[XXDEBUG_MORIBUND];
     unsigned moribund_next;
     unsigned moribund_count;
-    /* Loaded modules (base+size), for export-based symbol naming. */
-    xxdebug_vec modules; /* xxdebug_module */
-    void *sym_tables;    /* cached export tables (sym_table[]) */
-    int sym_table_count;
+    xxdebug_vec modules; /* xxdebug_module, including cached PE exports */
     char sym_name[256]; /* the last name xxdebug_symbol_name returned */
 };
 
-typedef struct {
-    uint64_t base, size;
-} xxdebug_module;
-
 static void xxdebug_note_module(xxdebug *d, uint64_t base, uint64_t size);
+static void xxdebug_forget_module(xxdebug *d, uint64_t base);
 static void xxdebug_forget_modules(xxdebug *d);
-static void sym_free_tables(xxdebug *d);
 
 /* ------------------------------------------------------------------------ */
 /*  Helpers                                                                 */
@@ -790,7 +796,7 @@ void xxdebug_destroy(xxdebug *debugger)
         }
     }
     debugger->backend->close(debugger->state);
-    sym_free_tables(debugger);
+    xxdebug_forget_modules(debugger);
     xxdebug_vec_free(&debugger->modules);
     xxdebug_vec_free(&debugger->breakpoints);
     free(debugger);
@@ -1163,6 +1169,10 @@ static int translate(xxdebug *debugger, xxdebug_event *event)
                 debugger->mode = event->u.module.mode;
                 debugger->stepover_active = 0;
             }
+            return 1;
+
+        case XXDEBUG_EVENT_MODULE_UNLOADED:
+            xxdebug_forget_module(debugger, event->u.module.base);
             return 1;
 
         case XXDEBUG_EVENT_PROCESS_EXITED:
@@ -2033,15 +2043,6 @@ xxdebug_status xxdebug_windows_post_message(xxdebug *debugger, uint64_t window, 
 /*  tables are cached per module so a whole-image IAT scan stays cheap.     */
 /* ------------------------------------------------------------------------ */
 
-typedef struct {
-    uint64_t base;
-    uint32_t exp_rva, exp_size, nfunc, nnames;
-    uint32_t *func;  /* AddressOfFunctions   (RVA[])  */
-    uint32_t *names; /* AddressOfNames       (RVA[])  */
-    uint16_t *ords;  /* AddressOfNameOrdinals (u16[]) */
-    int valid;       /* 1 built ok, -1 no exports / failed */
-} sym_table;
-
 #define SYM_MAX_EXPORTS 0x10000u
 
 static int sym_rd(xxdebug *d, uint64_t a, void *buf, size_t n)
@@ -2073,74 +2074,53 @@ static uint64_t sym_image_size(xxdebug *d, uint64_t base)
     return soi;
 }
 
-static void sym_free_tables(xxdebug *d)
+static void sym_free_table(sym_table *table)
 {
-    sym_table *t = (sym_table *)d->sym_tables;
-    int i;
-    for (i = 0; i < d->sym_table_count; ++i) {
-        free(t[i].func);
-        free(t[i].names);
-        free(t[i].ords);
-    }
-    free(d->sym_tables);
-    d->sym_tables = NULL;
-    d->sym_table_count = 0;
+    free(table->func);
+    free(table->names);
+    free(table->ords);
 }
 
-/* Build (or fetch cached) the export table of the module at base. */
-static sym_table *sym_get_table(xxdebug *d, uint64_t base)
+/* A completed read, including an image without named exports, is cached.
+ * I/O and allocation failures leave the module eligible for a later retry. */
+static int sym_load_table(xxdebug *d, xxdebug_module *module)
 {
-    sym_table *t = (sym_table *)d->sym_tables;
-    uint32_t lfanew, dirbase, magic, nfunc, nnames, af, an, ao;
-    uint8_t mz[2];
-    int i;
+    const uint64_t base = module->base;
+    uint64_t directory, exports;
+    uint32_t lfanew, functions, names, ordinals;
+    uint8_t mz[2], magic[2], signature[4];
+    sym_table table = {0};
 
-    for (i = 0; i < d->sym_table_count; ++i)
-        if (t[i].base == base) return t[i].valid ? &t[i] : NULL;
+    if (!sym_rd(d, base, mz, sizeof(mz))) return 0;
+    if (memcmp(mz, "MZ", sizeof(mz)) != 0) return 1;
+    if (!sym_rd32(d, base + 0x3c, &lfanew) || !sym_rd(d, base + lfanew, signature, sizeof(signature))) return 0;
+    if (memcmp(signature, "PE\0\0", sizeof(signature)) != 0) return 1;
+    if (!sym_rd(d, base + lfanew + 24, magic, sizeof(magic))) return 0;
+    if (magic[0] != 0x0b || (magic[1] != 1 && magic[1] != 2)) return 1;
+    directory = base + lfanew + 24 + (magic[1] == 2 ? 112u : 96u);
+    if (!sym_rd32(d, directory, &table.exp_rva) || !sym_rd32(d, directory + 4, &table.exp_size)) return 0;
+    if (table.exp_rva == 0) return 1;
 
-    /* Append a fresh (invalid) slot. */
-    {
-        sym_table *grown = (sym_table *)realloc(d->sym_tables, (size_t)(d->sym_table_count + 1) * sizeof(sym_table));
-        if (grown == NULL) return NULL;
-        d->sym_tables = grown;
-        t = grown;
+    exports = base + table.exp_rva;
+    if (!sym_rd32(d, exports + 20, &table.nfunc) || !sym_rd32(d, exports + 24, &table.nnames)) return 0;
+    if (!table.nfunc || !table.nnames || table.nfunc > SYM_MAX_EXPORTS || table.nnames > SYM_MAX_EXPORTS) return 1;
+    if (!sym_rd32(d, exports + 28, &functions) || !sym_rd32(d, exports + 32, &names) || !sym_rd32(d, exports + 36, &ordinals)) return 0;
+
+    size_t func_bytes = table.nfunc * sizeof(*table.func);
+    size_t name_bytes = table.nnames * sizeof(*table.names);
+    size_t ord_bytes = table.nnames * sizeof(*table.ords);
+    table.func = malloc(func_bytes);
+    table.names = malloc(name_bytes);
+    table.ords = malloc(ord_bytes);
+    if (!table.func || !table.names || !table.ords ||
+        !sym_rd(d, base + functions, table.func, func_bytes) ||
+        !sym_rd(d, base + names, table.names, name_bytes) ||
+        !sym_rd(d, base + ordinals, table.ords, ord_bytes)) {
+        sym_free_table(&table);
+        return 0;
     }
-    {
-        sym_table *e = &t[d->sym_table_count++];
-        memset(e, 0, sizeof(*e));
-        e->base = base;
-        e->valid = -1;
-
-        if (!sym_rd(d, base, mz, 2) || mz[0] != 'M' || mz[1] != 'Z') return NULL;
-        if (!sym_rd32(d, base + 0x3c, &lfanew)) return NULL;
-        {
-            uint8_t sig[4];
-            if (!sym_rd(d, base + lfanew, sig, 4) || sig[0] != 'P' || sig[1] != 'E') return NULL;
-        }
-        {
-            uint8_t m[2];
-            if (!sym_rd(d, base + lfanew + 24, m, 2)) return NULL;
-            magic = (uint32_t)m[0] | ((uint32_t)m[1] << 8);
-        }
-        dirbase = lfanew + 24 + (magic == 0x20b ? 112u : 96u);
-        if (!sym_rd32(d, base + dirbase, &e->exp_rva) || !sym_rd32(d, base + dirbase + 4, &e->exp_size)) return NULL;
-        if (e->exp_rva == 0) return NULL;
-        if (!sym_rd32(d, base + e->exp_rva + 20, &nfunc) || !sym_rd32(d, base + e->exp_rva + 24, &nnames) || !sym_rd32(d, base + e->exp_rva + 28, &af) ||
-            !sym_rd32(d, base + e->exp_rva + 32, &an) || !sym_rd32(d, base + e->exp_rva + 36, &ao))
-            return NULL;
-        if (nfunc > SYM_MAX_EXPORTS || nnames > SYM_MAX_EXPORTS) return NULL;
-        e->nfunc = nfunc;
-        e->nnames = nnames;
-        e->func = (uint32_t *)malloc((nfunc ? nfunc : 1) * 4);
-        e->names = (uint32_t *)malloc((nnames ? nnames : 1) * 4);
-        e->ords = (uint16_t *)malloc((nnames ? nnames : 1) * 2);
-        if (!e->func || !e->names || !e->ords) return NULL;
-        if ((nfunc && !sym_rd(d, base + af, e->func, nfunc * 4)) || (nnames && !sym_rd(d, base + an, e->names, nnames * 4)) ||
-            (nnames && !sym_rd(d, base + ao, e->ords, nnames * 2)))
-            return NULL;
-        e->valid = 1;
-        return e;
-    }
+    module->exports = table;
+    return 1;
 }
 
 /* Name the address by finding its module and matching an export exactly. */
@@ -2149,18 +2129,20 @@ static const char *sym_resolve(xxdebug *d, uint64_t address)
     size_t i;
     for (i = 0; i < d->modules.count; ++i) {
         xxdebug_module *m = mod_at(d, i);
-        sym_table *t;
+        const sym_table *t = &m->exports;
         uint32_t rva, fi, k;
 
         if (m->size == 0) m->size = sym_image_size(d, m->base);
-        if (m->size == 0 || address < m->base || address >= m->base + m->size) continue;
-        t = sym_get_table(d, m->base);
-        if (t == NULL) continue;
+        if (address < m->base || address - m->base >= m->size || address - m->base > UINT32_MAX) continue;
+        if (!m->exports_checked) {
+            if (!sym_load_table(d, m)) continue;
+            m->exports_checked = 1;
+        }
         rva = (uint32_t)(address - m->base);
         for (fi = 0; fi < t->nfunc; ++fi) {
             if (t->func[fi] != rva) continue;
             /* Forwarded exports point back into the export section. */
-            if (rva >= t->exp_rva && rva < t->exp_rva + t->exp_size) return NULL;
+            if (rva >= t->exp_rva && rva - t->exp_rva < t->exp_size) return NULL;
             for (k = 0; k < t->nnames; ++k) {
                 if (t->ords[k] != fi) continue;
                 if (sym_rd(d, m->base + t->names[k], d->sym_name, sizeof(d->sym_name) - 1)) {
@@ -2194,10 +2176,23 @@ static void xxdebug_note_module(xxdebug *d, uint64_t base, uint64_t size)
     }
 }
 
+static void xxdebug_forget_module(xxdebug *d, uint64_t base)
+{
+    for (size_t i = 0; i < d->modules.count; ++i) {
+        xxdebug_module *module = mod_at(d, i);
+        if (module->base == base) {
+            sym_free_table(&module->exports);
+            xxdebug_vec_remove(&d->modules, i);
+            return;
+        }
+    }
+}
+
 static void xxdebug_forget_modules(xxdebug *d)
 {
+    for (size_t i = 0; i < d->modules.count; ++i)
+        sym_free_table(&mod_at(d, i)->exports);
     d->modules.count = 0;
-    sym_free_tables(d);
 }
 
 const char *xxdebug_symbol_qualified_name(xxdebug *debugger, uint64_t address)

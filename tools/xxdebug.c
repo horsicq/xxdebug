@@ -19,7 +19,9 @@
 #include <xxdebug/xxdebug.h>
 
 #include <ctype.h>
+#include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -273,6 +275,19 @@ static int reg_index(const char *name, int *is_ip, int *is_flags, int *seg)
 
 static int parse_value(const char *text, uint64_t *value);
 
+static int parse_number(const char *text, int base, uint64_t *value)
+{
+    char *end;
+    uintmax_t parsed;
+
+    errno = 0;
+    parsed = strtoumax(text, &end, base);
+    if (end == text || *end != '\0' || errno == ERANGE || parsed > UINT64_MAX)
+        return 0;
+    *value = (uint64_t)parsed;
+    return 1;
+}
+
 /* SEG:OFF -> linear address; SEG is a segment register (its current base)
  * or a real-mode paragraph number. */
 static int parse_far(const char *text, uint64_t *value)
@@ -292,10 +307,11 @@ static int parse_far(const char *text, uint64_t *value)
     reg_index(left, &is_ip, &is_flags, &seg);
     if (seg >= 0) {
         if (xxdebug_get_regs(g_debugger, 0, &regs) != XXDEBUG_OK) return 0;
+        if (regs.seg_base[seg] > UINT64_MAX - offset) return 0;
         *value = regs.seg_base[seg] + offset;
         return 1;
     }
-    if (!parse_value(left, value)) return 0;
+    if (!parse_value(left, value) || *value > (UINT64_MAX - offset) / 16u) return 0;
     *value = *value * 16u + offset;
     return 1;
 }
@@ -303,7 +319,6 @@ static int parse_far(const char *text, uint64_t *value)
 /* number (hex with 0x, decimal or bare hex), register name, or SEG:OFF */
 static int parse_value(const char *text, uint64_t *value)
 {
-    char *end;
     int is_ip, is_flags, seg, index;
     xxdebug_x86_regs regs;
 
@@ -330,10 +345,13 @@ static int parse_value(const char *text, uint64_t *value)
             : seg >= 0 ? regs.seg[seg] : regs.gpr[index];
         return 1;
     }
-    *value = strtoull(text, &end, 0);
-    if (*end == '\0') return 1;
-    *value = strtoull(text, &end, 16);   /* bare hex, e.g. 401000 */
-    return *end == '\0';
+    return parse_number(text, 0, value) || parse_number(text, 16, value);
+}
+
+static int parse_count(const char *text, uint64_t maximum, uint64_t *value)
+{
+    const char *number = text[0] == '$' ? text + 1 : text;
+    return *number != '-' && parse_value(text, value) && *value <= maximum;
 }
 
 static void cmd_regs(void)
@@ -540,15 +558,20 @@ static void check(xxdebug_status status, const char *what)
 /* Returns 0 to quit. */
 static int execute(char *line)
 {
-    char *argv[32];
+    enum { max_args = 32 };
+    char *argv[max_args];
     int argc = 0;
     char *token = strtok(line, " \t\r\n");
     uint64_t a = 0, b = 0;
     uint32_t id = 0;
 
-    while (token != NULL && argc < 32) {
+    while (token != NULL && argc < max_args) {
         argv[argc++] = token;
         token = strtok(NULL, " \t\r\n");
+    }
+    if (token != NULL) {
+        printf("too many command arguments\n");
+        return 1;
     }
     if (argc == 0) return 1;
     if (!strcmp(argv[0], "q") || !strcmp(argv[0], "quit")) return 0;
@@ -568,7 +591,10 @@ static int execute(char *line)
     } else if (!strcmp(argv[0], "s") || !strcmp(argv[0], "si")
                || !strcmp(argv[0], "step")) {
         uint64_t n = 1;
-        if (argc > 1) parse_value(argv[1], &n);
+        if (argc > 1 && !parse_count(argv[1], UINT64_MAX, &n)) {
+            printf("usage: s [COUNT]\n");
+            return 1;
+        }
         while (n-- > 0 && !xxdebug_has_exited(g_debugger)) {
             xxdebug_status status = xxdebug_step(g_debugger, 0);
             check(status, "step");
@@ -588,20 +614,28 @@ static int execute(char *line)
                && argc > 1 && parse_value(argv[1], &a)) {
         xxdebug_status status;
         b = 1;
-        if (argc > 2) parse_value(argv[2], &b);
+        if (argc > 2 && !parse_count(argv[2], UINT32_MAX, &b)) {
+            printf("invalid watchpoint length\n");
+            return 1;
+        }
         status = xxdebug_set_breakpoint(g_debugger,
             argv[0][0] == 'w' ? XXDEBUG_BP_HW_WRITE : XXDEBUG_BP_HW_ACCESS,
             a, (uint32_t)b, 0, &id);
         if (status == XXDEBUG_OK) printf("watchpoint #%u at 0x%" PRIx64 "\n",
             id, a);
         else check(status, "watchpoint");
-    } else if (!strcmp(argv[0], "d") && argc > 1 && parse_value(argv[1], &a)) {
-        check(xxdebug_remove_breakpoint(g_debugger, (uint32_t)a), "delete");
-    } else if (!strcmp(argv[0], "en") && argc > 1 && parse_value(argv[1], &a)) {
-        check(xxdebug_enable_breakpoint(g_debugger, (uint32_t)a, 1), "enable");
-    } else if (!strcmp(argv[0], "dis") && argc > 1
-               && parse_value(argv[1], &a)) {
-        check(xxdebug_enable_breakpoint(g_debugger, (uint32_t)a, 0), "disable");
+    } else if (!strcmp(argv[0], "d") || !strcmp(argv[0], "en") || !strcmp(argv[0], "dis")) {
+        if (argc < 2 || !parse_count(argv[1], UINT32_MAX, &a)) {
+            printf("invalid breakpoint ID\n");
+            return 1;
+        }
+        id = (uint32_t)a;
+        if (!strcmp(argv[0], "d"))
+            check(xxdebug_remove_breakpoint(g_debugger, id), "delete");
+        else {
+            int enable = !strcmp(argv[0], "en");
+            check(xxdebug_enable_breakpoint(g_debugger, id, enable), enable ? "enable" : "disable");
+        }
     } else if (!strcmp(argv[0], "bl")) {
         cmd_breakpoints();
     } else if (!strcmp(argv[0], "r") || !strcmp(argv[0], "regs")) {
@@ -610,21 +644,33 @@ static int execute(char *line)
         cmd_set(argv[1], argv[2]);
     } else if (!strcmp(argv[0], "x") && argc > 1 && parse_value(argv[1], &a)) {
         b = 64;
-        if (argc > 2) parse_value(argv[2], &b);
+        if (argc > 2 && !parse_count(argv[2], UINT64_MAX, &b)) {
+            printf("usage: x ADDR [LEN]\n");
+            return 1;
+        }
         cmd_dump(a, b);
     } else if (!strcmp(argv[0], "u")) {
         a = current_ip();
         b = 8;
-        if (argc > 1) parse_value(argv[1], &a);
-        if (argc > 2) parse_value(argv[2], &b);
+        if ((argc > 1 && !parse_value(argv[1], &a)) ||
+            (argc > 2 && !parse_count(argv[2], UINT_MAX, &b))) {
+            printf("usage: u [ADDR] [COUNT]\n");
+            return 1;
+        }
         cmd_disasm(a, (unsigned)b);
     } else if (!strcmp(argv[0], "wm") && argc > 2
                && parse_value(argv[1], &a)) {
-        uint8_t bytes[30];
+        uint8_t bytes[max_args - 2];
         int i;
         size_t done = 0;
-        for (i = 2; i < argc; ++i)
-            bytes[i - 2] = (uint8_t)strtoul(argv[i], NULL, 16);
+        for (i = 2; i < argc; ++i) {
+            uint64_t byte;
+            if (argv[i][0] == '-' || !parse_number(argv[i], 16, &byte) || byte > UINT8_MAX) {
+                printf("invalid byte: %s\n", argv[i]);
+                return 1;
+            }
+            bytes[i - 2] = (uint8_t)byte;
+        }
         check(xxdebug_write_memory(g_debugger, a, bytes, (size_t)(argc - 2),
             &done), "write");
     } else if (!strcmp(argv[0], "sig") && argc > 3
@@ -712,9 +758,13 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--modules")) g_stop_on_modules = 1;
         else if (!strcmp(argv[i], "--format") && i + 1 < argc)
             options.format = parse_format(argv[++i]);
-        else if (!strcmp(argv[i], "--attach") && i + 1 < argc)
-            attach_pid = strtoull(argv[++i], NULL, 0);
-        else if (!strcmp(argv[i], "-x") && i + 1 < argc) script = argv[++i];
+        else if (!strcmp(argv[i], "--attach")) {
+            if (++i == argc || !isdigit((unsigned char)argv[i][0]) ||
+                !parse_number(argv[i], 0, &attach_pid) || attach_pid == 0) {
+                fprintf(stderr, "invalid process ID for --attach\n");
+                return 2;
+            }
+        } else if (!strcmp(argv[i], "-x") && i + 1 < argc) script = argv[++i];
         else if (!strcmp(argv[i], "--")) { ++i; break; }
         else {
             fprintf(stderr, "unknown option %s\n", argv[i]);
@@ -776,9 +826,10 @@ int main(int argc, char **argv)
             char *next = strchr(cursor, ';');
             if (next != NULL) *next++ = '\0';
             printf("(xxdebug) %s\n", cursor);
-            strncpy(line, cursor, sizeof(line) - 1);
-            line[sizeof(line) - 1] = '\0';
-            if (!execute(line)) break;
+            if (strlen(cursor) >= sizeof(line))
+                printf("command line too long\n");
+            else if (!execute(cursor))
+                break;
             cursor = next;
         }
         free(copy);
@@ -787,6 +838,14 @@ int main(int argc, char **argv)
             printf("(xxdebug) ");
             fflush(stdout);
             if (fgets(line, sizeof(line), stdin) == NULL) break;
+            if (strchr(line, '\n') == NULL) {
+                int ch = fgetc(stdin);
+                if (ch != '\n' && ch != EOF) {
+                    do { ch = fgetc(stdin); } while (ch != '\n' && ch != EOF);
+                    printf("command line too long\n");
+                    continue;
+                }
+            }
             if (!execute(line)) break;
         }
     }

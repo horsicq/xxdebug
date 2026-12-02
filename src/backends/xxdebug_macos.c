@@ -1361,9 +1361,9 @@ static xxdebug_status mac_attach(void *state, uint64_t pid)
 {
     mac_state *st = state;
     xxdebug_status result;
+    if (!pid || pid > INT_MAX || pid == (uint64_t)getpid()) return XXDEBUG_E_INVALID_ARGUMENT;
     if (st->pid || st->traced) return XXDEBUG_E_STATE;
     if (!mac_attach_thread_supported()) return XXDEBUG_E_UNSUPPORTED;
-    if (!pid || pid > INT_MAX || pid == (uint64_t)getpid()) return XXDEBUG_E_INVALID_ARGUMENT;
     result = mac_setup(st, (pid_t)pid, 0);
     if (result != XXDEBUG_OK) {
         uint32_t saved_error = xxdebug_os_error(st->owner);

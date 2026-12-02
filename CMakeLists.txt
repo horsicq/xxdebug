@@ -12,7 +12,12 @@ include(CTest)
 option(XXDEBUG_WITH_EMUL "Build the xxemul emulator backend" ON)
 option(XXDEBUG_WITH_NATIVE "Build the host debugger backend (Windows, Linux or macOS ARM64)" ON)
 option(XXDEBUG_BUILD_TOOLS "Build the xxdebug command-line debugger" ON)
-option(XXDEBUG_BUILD_TESTS "Build xxdebug tests" ${PROJECT_IS_TOP_LEVEL})
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+    set(_xxdebug_default_tests ON)
+else()
+    set(_xxdebug_default_tests OFF)
+endif()
+option(XXDEBUG_BUILD_TESTS "Build xxdebug tests" ${_xxdebug_default_tests})
 
 # Dependencies are sibling checkouts in qt5/_mylibs.
 set(XXDEBUG_XXEMUL_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../xxemul"
@@ -23,6 +28,9 @@ set(XXDEBUG_XXFCLIB_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../xxfclib"
     CACHE PATH "Path to the xxfclib source tree")
 
 function(xxdebug_add_dependencies)
+    if(BUILD_SHARED_LIBS)
+        set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+    endif()
     set(BUILD_SHARED_LIBS OFF)
     set(BUILD_TESTING OFF)
     set(XXEMUL_BUILD_TESTS OFF)
