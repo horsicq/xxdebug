@@ -166,7 +166,7 @@ static void run_scenario(const xxdebug_backend *backend, const scenario *sc,
     char text[128];
     uint8_t before = 0, after = 0;
     uint32_t length = 0;
-    uint32_t bp = 0, wp = 0;
+    uint32_t bp = 0, wp = 0, next_bp = 0;
     uint64_t entry, base, loop, counter, pc;
     size_t done = 0;
 
@@ -203,6 +203,12 @@ static void run_scenario(const xxdebug_backend *backend, const scenario *sc,
     CHECK_OK(xxdebug_disassemble(d, loop, 0, text, sizeof(text), &length));
     CHECK(strncmp(text, "inc", 3) == 0);
     CHECK(length >= 3);
+    {
+        const xxdebug_bp_policy invalid_policy = { XXDEBUG_BP_HIT_ALWAYS, 0 };
+        uint32_t invalid_id = 0;
+        CHECK(xxdebug_set_breakpoint_with_policy(d, XXDEBUG_BP_SOFTWARE, loop, 1,
+              XXDEBUG_BPF_TEMPORARY, &invalid_policy, &invalid_id) == XXDEBUG_E_INVALID_ARGUMENT);
+    }
 
     /* Breakpoint, hit twice: the second hit needs a working step-over. */
     CHECK_OK(xxdebug_read_memory(d, loop, &before, 1, &done));
@@ -218,6 +224,8 @@ static void run_scenario(const xxdebug_backend *backend, const scenario *sc,
     CHECK(read_uint(d, counter, sc->counter_size) == 0);
     CHECK_OK(xxdebug_continue(d, 0));
     CHECK_OK(next_event(d, &ev, &col));
+    if (ev.kind != XXDEBUG_EVENT_BREAKPOINT)
+        fprintf(stderr, "  expected repeated breakpoint, got event %u at 0x%" PRIx64 "\n", (unsigned)ev.kind, ev.address);
     CHECK(ev.kind == XXDEBUG_EVENT_BREAKPOINT);
     CHECK(ev.u.breakpoint.id == bp);
     CHECK(read_uint(d, counter, sc->counter_size) == 1);
@@ -229,6 +237,7 @@ static void run_scenario(const xxdebug_backend *backend, const scenario *sc,
     /* Data watchpoint on the counter. */
     CHECK_OK(xxdebug_set_breakpoint(d, XXDEBUG_BP_HW_WRITE, counter,
         sc->counter_size, 0, &wp));
+    CHECK_OK(xxdebug_set_breakpoint(d, XXDEBUG_BP_SOFTWARE, loop + length, 1, 0, &next_bp));
     CHECK_OK(xxdebug_continue(d, 0));
     CHECK_OK(next_event(d, &ev, &col));
     CHECK(ev.kind == XXDEBUG_EVENT_WATCHPOINT);
@@ -236,16 +245,31 @@ static void run_scenario(const xxdebug_backend *backend, const scenario *sc,
     CHECK(ev.u.breakpoint.is_write);
     CHECK(read_uint(d, counter, sc->counter_size) == 2);
     CHECK_OK(xxdebug_remove_breakpoint(d, wp));
+    CHECK_OK(xxdebug_continue(d, 0));
+    CHECK_OK(next_event(d, &ev, &col));
+    CHECK(ev.kind == XXDEBUG_EVENT_BREAKPOINT);
+    CHECK(ev.u.breakpoint.id == next_bp);
+    CHECK(read_uint(d, counter, sc->counter_size) == 2);
+    CHECK_OK(xxdebug_get_regs(d, 0, &regs));
+    CHECK(regs.pc == loop + length);
+    CHECK_OK(xxdebug_remove_breakpoint(d, next_bp));
 
     /* Two single steps: the loop instruction back to the top, then inc. */
     CHECK_OK(xxdebug_get_regs(d, 0, &regs));
     pc = regs.pc;
+    CHECK_OK(xxdebug_set_breakpoint(d, XXDEBUG_BP_SOFTWARE, loop, 1, 0, &next_bp));
     CHECK_OK(xxdebug_step(d, 0));
     CHECK_OK(next_event(d, &ev, &col));
     CHECK(ev.kind == XXDEBUG_EVENT_SINGLE_STEP);
     CHECK_OK(xxdebug_get_regs(d, 0, &regs));
     CHECK(regs.pc == loop);
     CHECK(regs.pc != pc);
+    CHECK_OK(xxdebug_continue(d, 0));
+    CHECK_OK(next_event(d, &ev, &col));
+    CHECK(ev.kind == XXDEBUG_EVENT_BREAKPOINT);
+    CHECK(ev.u.breakpoint.id == next_bp);
+    CHECK(read_uint(d, counter, sc->counter_size) == 2);
+    CHECK_OK(xxdebug_remove_breakpoint(d, next_bp));
     CHECK_OK(xxdebug_step(d, 0));
     CHECK_OK(next_event(d, &ev, &col));
     CHECK(ev.kind == XXDEBUG_EVENT_SINGLE_STEP);
@@ -262,6 +286,8 @@ static void run_scenario(const xxdebug_backend *backend, const scenario *sc,
     /* The program's own INT3 after its output. */
     CHECK_OK(xxdebug_continue(d, 0));
     CHECK_OK(next_event(d, &ev, &col));
+    if (ev.kind != XXDEBUG_EVENT_BREAKPOINT)
+        fprintf(stderr, "  expected program breakpoint, got event %u at 0x%" PRIx64 "\n", (unsigned)ev.kind, ev.address);
     CHECK(ev.kind == XXDEBUG_EVENT_BREAKPOINT);
     CHECK(ev.u.breakpoint.id == 0);
     if (sc->hello != NULL) CHECK(strstr(col.output, sc->hello) != NULL);
@@ -669,6 +695,8 @@ static void test_threads(const xxdebug_backend *backend, const char *path)
     CHECK_OK(xxdebug_run(d));
     CHECK(xxdebug_has_exited(d));
     CHECK(ctx.exit_code == 5);
+    if (ctx.hits != 12)
+        fprintf(stderr, "  expected 12 thread breakpoint hits, got %d from %d threads\n", ctx.hits, ctx.tid_count);
     CHECK(ctx.hits == 12);
     CHECK(ctx.wrong_pc == 0);
     CHECK(ctx.tid_count == 4);

@@ -1136,8 +1136,8 @@ static int translate(xxdebug *debugger, xxdebug_event *event)
                      * our hidden step-over or a stale removed INT3. */
                     if (debugger->stepover_active && debugger->stepover_tid == event->tid) finish_stepover(debugger);
                     debugger->user_step_pending = 0;
+                    return 1;
                 }
-                return 1;
             }
         }
     }
@@ -1269,8 +1269,7 @@ xxdebug_status xxdebug_wait_event(xxdebug *debugger, xxdebug_event *event, uint3
             if (event->kind == XXDEBUG_EVENT_PROCESS_EXITED) {
                 debugger->target = XXDEBUG_TARGET_EXITED;
             } else if ((debugger->backend->caps & XXDEBUG_CAP_OWN_BREAKPOINTS) == 0 &&
-                       (event->kind == XXDEBUG_EVENT_BREAKPOINT || event->kind == XXDEBUG_EVENT_ENTRY_POINT || event->kind == XXDEBUG_EVENT_SINGLE_STEP ||
-                        event->kind == XXDEBUG_EVENT_WATCHPOINT || event->kind == XXDEBUG_EVENT_BREAK_IN) &&
+                       (event->kind == XXDEBUG_EVENT_BREAKPOINT || event->kind == XXDEBUG_EVENT_ENTRY_POINT) &&
                        debugger->backend->get_regs != NULL && debugger->backend->get_regs(debugger->state, event->tid, &regs) == XXDEBUG_OK) {
                 debugger->parked_tid = event->tid;
                 debugger->parked_ip = regs.pc;
