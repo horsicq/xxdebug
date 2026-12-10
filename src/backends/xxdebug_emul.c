@@ -145,6 +145,10 @@ static xxdebug_format detect_format(const char *path)
                 else format = XXDEBUG_FORMAT_AUTO;
             }
         }
+    } else if (got >= 8 && rd32(header) == UINT32_C(0xfeedfacf)) {
+        format = XXDEBUG_FORMAT_MACHO64;
+    } else if (got >= 8 && rd32(header) == UINT32_C(0xfeedface)) {
+        format = XXDEBUG_FORMAT_MACHO32;
     } else if (ends_with_ci(path, ".com")) {
         format = XXDEBUG_FORMAT_COM;
     }
@@ -161,6 +165,8 @@ static xxemul_image_format to_emul_format(xxdebug_format format)
         case XXDEBUG_FORMAT_PE64: return XXEMUL_IMAGE_PE64;
         case XXDEBUG_FORMAT_ELF32: return XXEMUL_IMAGE_ELF32;
         case XXDEBUG_FORMAT_ELF64: return XXEMUL_IMAGE_ELF64;
+        case XXDEBUG_FORMAT_MACHO32: return XXEMUL_IMAGE_MACHO32;
+        case XXDEBUG_FORMAT_MACHO64: return XXEMUL_IMAGE_MACHO64;
         default: return 0;
     }
 }
