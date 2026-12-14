@@ -746,7 +746,9 @@ int main(int argc, char **argv)
     xxdebug_status status;
     char line[1024];
 
-    setvbuf(stdout, NULL, _IOLBF, 0);
+    /* The UCRT rejects setvbuf with size 0 (invalid parameter -> fast-fail);
+     * the CLI only needs unbuffered output for its prompts and events. */
+    setvbuf(stdout, NULL, _IONBF, 0);
     memset(&options, 0, sizeof(options));
     for (i = 1; i < argc && argv[i][0] == '-'; ++i) {
         if (!strcmp(argv[i], "--emul")) use_emul = 1;
