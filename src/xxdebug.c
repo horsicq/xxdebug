@@ -24,6 +24,8 @@ typedef enum xxdebug_target_state {
 
 typedef struct xxdebug_bp_entry {
     xxdebug_breakpoint pub;
+    char condition[XXDEBUG_CONDITION_SIZE];
+    char log_template[XXDEBUG_LOG_TEMPLATE_SIZE];
     xxdebug_bp_policy policy; /* Core-owned; does not alter backend/public ABI. */
     xxdebug_sw_encoding encoding;
     uint8_t saved[2]; /* Original bytes under the software patch. */
@@ -55,6 +57,10 @@ typedef struct {
 } xxdebug_module;
 
 struct xxdebug {
+    xxdebug_log_sink log_sink;
+    void *log_user;
+    int skip_condition;
+    char condition_error[128];
     xxdebug_x86_profile profile;
     int att_syntax;
     const xxdebug_backend *backend;
@@ -646,14 +652,12 @@ xxdebug_status xxdebug_get_software_breakpoint_encodings(xxdebug *debugger, uint
     return XXDEBUG_OK;
 }
 
-static xxdebug_status bp_add(xxdebug *debugger, xxdebug_bp_type type, uint64_t address, uint32_t size, xxdebug_bp_flags flags, const xxdebug_bp_policy *policy,
-                             xxdebug_sw_encoding encoding, int internal, uint32_t *id)
+static xxdebug_status bp_prepare(xxdebug *debugger, xxdebug_bp_type type, uint64_t address, uint32_t size, xxdebug_bp_flags flags, const xxdebug_bp_policy *policy,
+                             xxdebug_sw_encoding encoding, const xxdebug_bp_entry *old, xxdebug_bp_entry *bp)
 {
-    xxdebug_bp_entry *bp;
     xxdebug_status status;
     int own = (debugger->backend->caps & XXDEBUG_CAP_OWN_BREAKPOINTS) != 0;
     int slot = -1;
-    uint32_t new_id;
     uint32_t encodings;
     uint8_t patch[2] = {0, 0}, width = 0;
 
@@ -668,7 +672,7 @@ static xxdebug_status bp_add(xxdebug *debugger, xxdebug_bp_type type, uint64_t a
         if (status != XXDEBUG_OK) return status;
         if (!(encodings & (1u << encoding))) return XXDEBUG_E_UNSUPPORTED;
         if (!own) width = (uint8_t)sw_bytes(encoding, patch);
-        if (width && ((uint64_t)(width - 1u) > UINT64_MAX - address || sw_conflict(debugger, NULL, address, patch, width))) return XXDEBUG_E_INVALID_ARGUMENT;
+        if (width && ((uint64_t)(width - 1u) > UINT64_MAX - address || sw_conflict(debugger, old, address, patch, width))) return XXDEBUG_E_INVALID_ARGUMENT;
         if (width == 2) {
             status = sw_instruction_valid(debugger, address, 0, NULL, 0);
             if (status != XXDEBUG_OK) return status;
@@ -678,13 +682,10 @@ static xxdebug_status bp_add(xxdebug *debugger, xxdebug_bp_type type, uint64_t a
     if ((size != 1u && size != 2u && size != 4u && size != 8u) || !(support.sizes & size)) return XXDEBUG_E_INVALID_ARGUMENT;
     if ((uint64_t)(size - 1u) > UINT64_MAX - address || (support.aligned && (address & (uint64_t)(size - 1u)))) return XXDEBUG_E_INVALID_ARGUMENT;
     if (!own && type != XXDEBUG_BP_SOFTWARE) {
-        slot = hw_free_slot(debugger);
+        slot = old && old->hw_slot >= 0 ? old->hw_slot : hw_free_slot(debugger);
         if (slot < 0) return XXDEBUG_E_NO_RESOURCES;
     }
-    bp = (xxdebug_bp_entry *)xxdebug_vec_push(&debugger->breakpoints);
-    if (bp == NULL) return XXDEBUG_E_OUT_OF_MEMORY;
-    new_id = debugger->next_id++;
-    bp->pub.id = new_id;
+    memset(bp, 0, sizeof(*bp));
     bp->pub.type = type;
     bp->pub.flags = flags;
     bp->pub.size = size;
@@ -695,8 +696,23 @@ static xxdebug_status bp_add(xxdebug *debugger, xxdebug_bp_type type, uint64_t a
     bp->width = width;
     memcpy(bp->patch, patch, sizeof(patch));
     bp->backend_owned = (uint8_t)own;
-    bp->internal = (uint8_t)internal;
     bp->hw_slot = slot;
+    return XXDEBUG_OK;
+}
+
+static xxdebug_status bp_add(xxdebug *debugger, xxdebug_bp_type type, uint64_t address, uint32_t size, xxdebug_bp_flags flags, const xxdebug_bp_policy *policy,
+                             xxdebug_sw_encoding encoding, int internal, uint32_t *id)
+{
+    xxdebug_bp_entry prepared, *bp;
+    uint32_t new_id;
+    xxdebug_status status = bp_prepare(debugger, type, address, size, flags, policy, encoding, NULL, &prepared);
+    if (status != XXDEBUG_OK) return status;
+    bp = (xxdebug_bp_entry *)xxdebug_vec_push(&debugger->breakpoints);
+    if (bp == NULL) return XXDEBUG_E_OUT_OF_MEMORY;
+    *bp = prepared;
+    bp->internal = (uint8_t)internal;
+    new_id = debugger->next_id++;
+    bp->pub.id = new_id;
     status = bp->pub.enabled ? bp_arm(debugger, bp) : XXDEBUG_OK;
     if (status != XXDEBUG_OK) {
         if (bp->inserted) {
@@ -706,7 +722,7 @@ static xxdebug_status bp_add(xxdebug *debugger, xxdebug_bp_type type, uint64_t a
         }
         size_t index;
         if (bp_find_id(debugger, new_id, &index) != NULL) xxdebug_vec_remove(&debugger->breakpoints, index);
-        if (slot >= 0) hw_apply_all(debugger);
+        if (prepared.hw_slot >= 0) hw_apply_all(debugger);
         return status;
     }
     if (id != NULL) *id = new_id;
@@ -1081,9 +1097,26 @@ static void report_hit(xxdebug *debugger, xxdebug_bp_entry *bp, xxdebug_event *e
 {
     uint32_t id = bp->pub.id;
 
-    if (bp->pub.hit_count != UINT64_MAX) ++bp->pub.hit_count;
     event->u.breakpoint.id = bp->internal ? 0u : id;
     event->u.breakpoint.type = bp->pub.type;
+    if (bp->condition[0]) {
+        int match = xxdebug_condition_matches(debugger, event->tid, bp->condition, debugger->condition_error);
+        if (match <= 0) {
+            debugger->skip_condition = match == 0;
+            return;
+        }
+    }
+    if (bp->log_template[0]) {
+        char line[XXDEBUG_LOG_LINE_SIZE];
+        if (!debugger->log_sink) {
+            strcpy(debugger->condition_error, "Breakpoint log has no output sink");
+            return;
+        }
+        if (!xxdebug_format_log(debugger, event->tid, bp->log_template, line, debugger->condition_error, NULL)) return;
+        debugger->log_sink(debugger->log_user, id, line);
+        debugger->skip_condition = 1;
+    }
+    if (bp->pub.hit_count != UINT64_MAX) ++bp->pub.hit_count;
     if (id == debugger->entry_bp_id) {
         event->kind = XXDEBUG_EVENT_ENTRY_POINT;
         debugger->entry_bp_id = 0;
@@ -1266,6 +1299,9 @@ xxdebug_status xxdebug_wait_event(xxdebug *debugger, xxdebug_event *event, uint3
         status = debugger->backend->wait_event(debugger->state, event, timeout_ms);
         if (status != XXDEBUG_OK) return status;
         debugger->target = XXDEBUG_TARGET_STOPPED;
+        int stepping = debugger->user_step_pending && debugger->user_step_tid == event->tid;
+        debugger->skip_condition = 0;
+        debugger->condition_error[0] = 0;
         if (translate(debugger, event)) {
             xxdebug_x86_regs regs;
             if (event->kind == XXDEBUG_EVENT_PROCESS_EXITED) {
@@ -1275,6 +1311,20 @@ xxdebug_status xxdebug_wait_event(xxdebug *debugger, xxdebug_event *event, uint3
                        debugger->backend->get_regs != NULL && debugger->backend->get_regs(debugger->state, event->tid, &regs) == XXDEBUG_OK) {
                 debugger->parked_tid = event->tid;
                 debugger->parked_ip = regs.pc;
+            }
+            /* Resume only after recording the parked PC so execution can pass
+             * the trap. An explicit step must still finish at this address. */
+            if (debugger->skip_condition) {
+                if (stepping || debugger->break_requested) {
+                    event->kind = debugger->break_requested ? XXDEBUG_EVENT_BREAK_IN : XXDEBUG_EVENT_SINGLE_STEP;
+                    debugger->break_requested = 0;
+                    memset(&event->u, 0, sizeof(event->u));
+                } else if (do_resume(debugger, XXDEBUG_RESUME_CONTINUE, event->tid, 0) == XXDEBUG_OK) {
+                    if (timeout_ms != XXDEBUG_INFINITE) return XXDEBUG_E_TIMEOUT;
+                    continue;
+                } else {
+                    strcpy(debugger->condition_error, "Condition: cannot resume after a skipped hit");
+                }
             }
             return XXDEBUG_OK;
         }
@@ -1706,6 +1756,107 @@ xxdebug_status xxdebug_set_breakpoint_ex(xxdebug *debugger, xxdebug_bp_type type
     if (status != XXDEBUG_OK) return status;
     if (debugger->target == XXDEBUG_TARGET_RUNNING) return XXDEBUG_E_STATE;
     return bp_add(debugger, type, address, size, flags, &normalized, encoding, 0, id);
+}
+
+xxdebug_status xxdebug_edit_breakpoint(xxdebug *debugger, uint32_t id, xxdebug_bp_type type, uint64_t address, uint32_t size,
+                                        const xxdebug_bp_policy *policy, xxdebug_sw_encoding encoding)
+{
+    if (!debugger || !policy || policy->mode > XXDEBUG_BP_HIT_COUNT) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (debugger->target != XXDEBUG_TARGET_STOPPED || debugger->stepover_active) return XXDEBUG_E_STATE;
+    xxdebug_bp_entry *bp = bp_find_id(debugger, id, NULL);
+    if (!bp || bp->internal) return XXDEBUG_E_NOT_FOUND;
+    xxdebug_bp_policy normalized = *policy;
+    if (normalized.mode == XXDEBUG_BP_HIT_COUNT && normalized.count <= bp->pub.hit_count) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (normalized.mode != XXDEBUG_BP_HIT_COUNT) normalized.count = normalized.mode == XXDEBUG_BP_HIT_ONESHOT ? 1 : 0;
+    xxdebug_bp_flags flags = bp->pub.flags & ~(XXDEBUG_BPF_TEMPORARY | XXDEBUG_BPF_DISABLED);
+    if (normalized.mode == XXDEBUG_BP_HIT_ONESHOT) flags |= XXDEBUG_BPF_TEMPORARY;
+    if (!bp->pub.enabled) flags |= XXDEBUG_BPF_DISABLED;
+    xxdebug_bp_entry next;
+    xxdebug_status status = bp_prepare(debugger, type, address, size, flags, &normalized, encoding, bp, &next);
+    if (status != XXDEBUG_OK) return status;
+    if (bp->pub.address == address && bp->pub.type == type && bp->pub.size == next.pub.size && bp->encoding == encoding) {
+        bp->policy = normalized;
+        bp->pub.flags = flags;
+        return XXDEBUG_OK;
+    }
+    next.pub.id = id;
+    next.pub.hit_count = bp->pub.hit_count;
+    memcpy(next.log_template, bp->log_template, sizeof(next.log_template));
+    memcpy(next.condition, bp->condition, sizeof(next.condition));
+    if (bp->pub.enabled || bp->inserted) {
+        status = bp_disarm(debugger, bp);
+        if (status != XXDEBUG_OK) return status;
+    }
+    /* Snapshot after disarm so rollback reinstalls the original patch. */
+    xxdebug_bp_entry previous = *bp;
+    *bp = next;
+    if (previous.hw_slot >= 0 && next.hw_slot < 0) status = hw_apply_all(debugger);
+    if (status == XXDEBUG_OK && bp->pub.enabled) status = bp_arm(debugger, bp);
+    if (status == XXDEBUG_OK || bp->inserted) return status;
+    *bp = previous;
+    if (next.hw_slot >= 0 && previous.hw_slot < 0) hw_apply_all(debugger);
+    if (bp->pub.enabled) {
+        xxdebug_status restored = bp_arm(debugger, bp);
+        if (restored != XXDEBUG_OK) {
+            if (!bp->inserted) bp->pub.enabled = 0;
+            return restored;
+        }
+    }
+    return status;
+}
+
+xxdebug_status xxdebug_set_breakpoint_condition(xxdebug *debugger, uint32_t id, const char *text)
+{
+    if (!debugger || xxdebug_validate_condition(text, NULL) != XXDEBUG_OK) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (debugger->target == XXDEBUG_TARGET_RUNNING) return XXDEBUG_E_STATE;
+    xxdebug_bp_entry *bp = bp_find_id(debugger, id, NULL);
+    if (!bp || bp->internal) return XXDEBUG_E_NOT_FOUND;
+    memmove(bp->condition, text, strlen(text) + 1);
+    return XXDEBUG_OK;
+}
+
+const char *xxdebug_get_breakpoint_condition(const xxdebug *debugger, uint32_t id)
+{
+    if (debugger) {
+        for (size_t i = 0; i < debugger->breakpoints.count; ++i) {
+            const xxdebug_bp_entry *bp = XXDEBUG_VEC_AT(&debugger->breakpoints, xxdebug_bp_entry, i);
+            if (!bp->internal && bp->pub.id == id) return bp->condition;
+        }
+    }
+    return NULL;
+}
+
+void xxdebug_set_log_sink(xxdebug *debugger, xxdebug_log_sink sink, void *user)
+{
+    if (!debugger) return;
+    debugger->log_sink = sink;
+    debugger->log_user = user;
+}
+
+xxdebug_status xxdebug_set_breakpoint_log(xxdebug *debugger, uint32_t id, const char *text)
+{
+    if (!debugger || xxdebug_validate_log_template(text, NULL) != XXDEBUG_OK) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (debugger->target == XXDEBUG_TARGET_RUNNING) return XXDEBUG_E_STATE;
+    xxdebug_bp_entry *bp = bp_find_id(debugger, id, NULL);
+    if (!bp || bp->internal) return XXDEBUG_E_NOT_FOUND;
+    memmove(bp->log_template, text, strlen(text) + 1);
+    return XXDEBUG_OK;
+}
+
+const char *xxdebug_get_breakpoint_log(const xxdebug *debugger, uint32_t id)
+{
+    if (debugger) {
+        for (size_t i = 0; i < debugger->breakpoints.count; ++i) {
+            const xxdebug_bp_entry *bp = XXDEBUG_VEC_AT(&debugger->breakpoints, xxdebug_bp_entry, i);
+            if (!bp->internal && bp->pub.id == id) return bp->log_template;
+        }
+    }
+    return NULL;
+}
+
+const char *xxdebug_condition_error(const xxdebug *debugger)
+{
+    return debugger && debugger->condition_error[0] ? debugger->condition_error : NULL;
 }
 
 xxdebug_status xxdebug_remove_breakpoint(xxdebug *debugger, uint32_t id)

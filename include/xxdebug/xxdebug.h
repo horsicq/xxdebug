@@ -708,6 +708,24 @@ XXDEBUG_API xxdebug_status xxdebug_get_software_breakpoint_encodings(xxdebug *de
 XXDEBUG_API xxdebug_status xxdebug_set_breakpoint_ex(xxdebug *debugger, xxdebug_bp_type type, uint64_t address, uint32_t size, xxdebug_bp_flags flags,
                                                      const xxdebug_bp_policy *policy, xxdebug_sw_encoding encoding, uint32_t *id);
 XXDEBUG_API xxdebug_status xxdebug_get_breakpoint_encoding(const xxdebug *debugger, uint32_t id, xxdebug_sw_encoding *encoding);
+/* Replace a stopped target's breakpoint in place, keeping its ID, hit count and enabled state. */
+XXDEBUG_API xxdebug_status xxdebug_edit_breakpoint(xxdebug *debugger, uint32_t id, xxdebug_bp_type type, uint64_t address, uint32_t size,
+                                                   const xxdebug_bp_policy *policy, xxdebug_sw_encoding encoding);
+/* Empty conditions match every hit. Validation never accesses the target. */
+#define XXDEBUG_CONDITION_SIZE 256
+#define XXDEBUG_LOG_TEMPLATE_SIZE 256
+#define XXDEBUG_LOG_LINE_SIZE 2048
+/* A nonempty template logs matching hits and resumes. The synchronous sink
+ * must copy the borrowed message and must not re-enter the debugger. */
+typedef void (*xxdebug_log_sink)(void *user, uint32_t id, const char *message);
+XXDEBUG_API void xxdebug_set_log_sink(xxdebug *debugger, xxdebug_log_sink sink, void *user);
+XXDEBUG_API xxdebug_status xxdebug_validate_log_template(const char *text, size_t *error_offset);
+XXDEBUG_API xxdebug_status xxdebug_set_breakpoint_log(xxdebug *debugger, uint32_t id, const char *text);
+XXDEBUG_API const char *xxdebug_get_breakpoint_log(const xxdebug *debugger, uint32_t id);
+XXDEBUG_API xxdebug_status xxdebug_validate_condition(const char *text, size_t *error_offset);
+XXDEBUG_API xxdebug_status xxdebug_set_breakpoint_condition(xxdebug *debugger, uint32_t id, const char *text);
+XXDEBUG_API const char *xxdebug_get_breakpoint_condition(const xxdebug *debugger, uint32_t id);
+XXDEBUG_API const char *xxdebug_condition_error(const xxdebug *debugger);
 XXDEBUG_API xxdebug_status xxdebug_remove_breakpoint(xxdebug *debugger, uint32_t id);
 XXDEBUG_API xxdebug_status xxdebug_enable_breakpoint(xxdebug *debugger, uint32_t id, int enabled);
 XXDEBUG_API xxdebug_status xxdebug_get_breakpoint(const xxdebug *debugger, uint32_t id, xxdebug_breakpoint *breakpoint);

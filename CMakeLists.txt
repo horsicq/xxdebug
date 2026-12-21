@@ -69,6 +69,7 @@ set(_xxdebug_sources
     include/xxdebug/xxdebug.h
     src/xxdebug_internal.h
     src/xxdebug.c
+    src/xxdebug_condition.c
     src/backends/xxdebug_backends.c
     src/backends/xxdebug_mem.c
 )

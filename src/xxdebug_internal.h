@@ -8,6 +8,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+int xxdebug_format_log(xxdebug *debugger, uint64_t tid, const char *text, char *line, char error[128], size_t *offset);
+int xxdebug_condition_matches(xxdebug *debugger, uint64_t tid, const char *text, char error[128]);
+
 /* Small helpers shared by the backends. */
 
 /* Growable array of plain structs. */
