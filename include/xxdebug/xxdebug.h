@@ -615,6 +615,9 @@ XXDEBUG_API xxdebug_status xxdebug_write_memory(xxdebug *debugger, uint64_t addr
 
 /* Registers. tid 0 means the current thread. The architecture-specific
  * accessor returns XXDEBUG_E_UNSUPPORTED for a different architecture. */
+/* Read x87 and SSE state for a stopped thread in little-endian FXSAVE
+ * layout. Optional, independent of the writable general register file. */
+XXDEBUG_API xxdebug_status xxdebug_get_x86_fxsave(xxdebug *debugger, uint64_t tid, uint8_t bytes[512]);
 XXDEBUG_API xxdebug_status xxdebug_get_regs(xxdebug *debugger, uint64_t tid, xxdebug_x86_regs *regs);
 XXDEBUG_API xxdebug_status xxdebug_set_regs(xxdebug *debugger, uint64_t tid, const xxdebug_x86_regs *regs);
 XXDEBUG_API xxdebug_status xxdebug_get_arm64_regs(xxdebug *debugger, uint64_t tid, xxdebug_arm64_regs *regs);

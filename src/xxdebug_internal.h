@@ -37,4 +37,9 @@ struct xx_io_device;
 size_t xxdebug_io_read(struct xx_io_device *io, uint64_t address, void *buffer, size_t size);
 size_t xxdebug_io_write(struct xx_io_device *io, uint64_t address, const void *buffer, size_t size);
 
+/* Built-in optional readers keep the public backend ABI unchanged. */
+xxdebug_status xxdebug_linux_fxsave(void *state, uint64_t tid, uint8_t bytes[512]);
+xxdebug_status xxdebug_windows_fxsave(void *state, uint64_t tid, uint8_t bytes[512]);
+xxdebug_status xxdebug_emul_fxsave(void *state, uint64_t tid, uint8_t bytes[512]);
+
 #endif

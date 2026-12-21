@@ -1056,6 +1056,24 @@ static xxdebug_status lx_write_memory(void *state, uint64_t address, const void 
 /*  Registers                                                               */
 /* ------------------------------------------------------------------------ */
 
+xxdebug_status xxdebug_linux_fxsave(void *state, uint64_t tid, uint8_t bytes[512])
+{
+    lx_state *st = state;
+    lx_thread *thread = lx_find(st, (pid_t)tid);
+    if (!thread || (uint64_t)(pid_t)tid != tid) return XXDEBUG_E_NOT_FOUND;
+    if (!thread->stopped) return XXDEBUG_E_STATE;
+#if defined(__x86_64__)
+    struct user_fpregs_struct fp;
+    if (ptrace(PTRACE_GETFPREGS, (pid_t)tid, NULL, &fp) != 0) return os_fail(st);
+#else
+    struct user_fpxregs_struct fp;
+    if (ptrace(PTRACE_GETFPXREGS, (pid_t)tid, NULL, &fp) != 0) return os_fail(st);
+#endif
+    _Static_assert(sizeof(fp) == 512, "Expected FXSAVE layout");
+    memcpy(bytes, &fp, sizeof(fp));
+    return XXDEBUG_OK;
+}
+
 static xxdebug_status lx_get_regs(void *state, uint64_t tid64, xxdebug_x86_regs *out)
 {
     lx_state *st = (lx_state *)state;

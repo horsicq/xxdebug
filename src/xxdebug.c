@@ -1453,6 +1453,23 @@ xxdebug_status xxdebug_write_memory(xxdebug *debugger, uint64_t address, const v
     return status;
 }
 
+xxdebug_status xxdebug_get_x86_fxsave(xxdebug *debugger, uint64_t tid, uint8_t bytes[512])
+{
+    if (!debugger || !bytes) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (debugger->target != XXDEBUG_TARGET_STOPPED) return XXDEBUG_E_STATE;
+    if (!tid) tid = debugger->current_tid;
+#ifdef XXDEBUG_HAVE_LINUX
+    if (debugger->backend == xxdebug_backend_linux()) return xxdebug_linux_fxsave(debugger->state, tid, bytes);
+#endif
+#ifdef XXDEBUG_HAVE_WINDOWS
+    if (debugger->backend == xxdebug_backend_windows()) return xxdebug_windows_fxsave(debugger->state, tid, bytes);
+#endif
+#ifdef XXDEBUG_HAVE_EMUL
+    if (debugger->backend == xxdebug_backend_emul()) return xxdebug_emul_fxsave(debugger->state, tid, bytes);
+#endif
+    return XXDEBUG_E_UNSUPPORTED;
+}
+
 xxdebug_status xxdebug_get_regs(xxdebug *debugger, uint64_t tid, xxdebug_x86_regs *regs)
 {
     if (debugger == NULL || regs == NULL) return XXDEBUG_E_INVALID_ARGUMENT;

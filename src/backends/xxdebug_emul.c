@@ -696,6 +696,14 @@ static xxdebug_status emul_write_memory(void *state, uint64_t address, const voi
     return i == 0 ? XXDEBUG_E_ACCESS : XXDEBUG_OK;
 }
 
+xxdebug_status xxdebug_emul_fxsave(void *state, uint64_t tid, uint8_t bytes[512])
+{
+    emul_state *st = state;
+    if (!st->emu) return XXDEBUG_E_STATE;
+    if (tid && tid != EMUL_TID) return XXDEBUG_E_NOT_FOUND;
+    return xxemul_get_x86_fxsave(st->emu, bytes) == XXEMUL_STATUS_OK ? XXDEBUG_OK : XXDEBUG_E_UNSUPPORTED;
+}
+
 static xxdebug_status emul_get_regs(void *state, uint64_t tid, xxdebug_x86_regs *regs)
 {
     emul_state *st = (emul_state *)state;

@@ -845,6 +845,31 @@ static xxdebug_status win_write_memory(void *state, uint64_t address, const void
 /*  Registers                                                               */
 /* ------------------------------------------------------------------------ */
 
+xxdebug_status xxdebug_windows_fxsave(void *state, uint64_t tid, uint8_t bytes[512])
+{
+    win_state *st = state;
+    win_thread *t = win_find_thread(st, (DWORD)tid);
+    CONTEXT c = {0};
+    if (!t || (DWORD)tid != tid) return XXDEBUG_E_NOT_FOUND;
+#ifdef _WIN64
+    if (st->wow64) {
+        WOW64_CONTEXT wow = {0};
+        wow.ContextFlags = WOW64_CONTEXT_EXTENDED_REGISTERS;
+        if (!Wow64GetThreadContext(t->handle, &wow)) return os_fail(st);
+        memcpy(bytes, wow.ExtendedRegisters, 512);
+        return XXDEBUG_OK;
+    }
+    c.ContextFlags = CONTEXT_FLOATING_POINT;
+    if (!GetThreadContext(t->handle, &c)) return os_fail(st);
+    memcpy(bytes, &c.FltSave, 512);
+#else
+    c.ContextFlags = CONTEXT_EXTENDED_REGISTERS;
+    if (!GetThreadContext(t->handle, &c)) return os_fail(st);
+    memcpy(bytes, c.ExtendedRegisters, 512);
+#endif
+    return XXDEBUG_OK;
+}
+
 static xxdebug_status win_get_regs(void *state, uint64_t tid, xxdebug_x86_regs *out)
 {
     win_state *st = (win_state *)state;
