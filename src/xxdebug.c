@@ -1355,6 +1355,36 @@ int xxdebug_has_exited(const xxdebug *debugger)
     return debugger != NULL && debugger->target == XXDEBUG_TARGET_EXITED;
 }
 
+static int visit_images(xxdebug *debugger, xxdebug_image_fn visit, void *user, int full, xxdebug_module_fn extended)
+{
+#ifdef XXDEBUG_HAVE_LINUX
+    if ((visit || extended) && debugger && debugger->backend == xxdebug_backend_linux())
+        return xxdebug_linux_images(debugger->state, visit, user, full, extended);
+#else
+    (void)debugger;
+    (void)visit;
+    (void)user;
+    (void)full;
+    (void)extended;
+#endif
+    return 0;
+}
+
+int xxdebug_visit_linux_images(xxdebug *debugger, xxdebug_image_fn visit, void *user)
+{
+    return visit_images(debugger, visit, user, 0, NULL);
+}
+
+int xxdebug_visit_linux_modules(xxdebug *debugger, xxdebug_image_fn visit, void *user)
+{
+    return visit_images(debugger, visit, user, 1, NULL);
+}
+
+int xxdebug_visit_linux_modules_ex(xxdebug *debugger, xxdebug_module_fn visit, void *user)
+{
+    return visit_images(debugger, NULL, user, 1, visit);
+}
+
 void xxdebug_set_linux_events(xxdebug *debugger, int forks, int modules, int exits)
 {
 #ifdef XXDEBUG_HAVE_LINUX

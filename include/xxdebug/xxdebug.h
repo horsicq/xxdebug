@@ -611,6 +611,15 @@ XXDEBUG_API int xxdebug_is_running(const xxdebug *debugger);
 XXDEBUG_API int xxdebug_has_exited(const xxdebug *debugger);
 /* Optional native Linux monitoring. Takes effect on the next resume. */
 XXDEBUG_API void xxdebug_set_linux_events(xxdebug *debugger, int forks, int modules, int exits);
+/* Enumerate the current Linux shared images without changing the event baseline.
+ * Paths are borrowed for the callback. Returns zero if the scan failed. */
+typedef void (*xxdebug_image_fn)(void *user, const char *path, uint64_t base, uint64_t end);
+XXDEBUG_API int xxdebug_visit_linux_images(xxdebug *debugger, xxdebug_image_fn visit, void *user);
+/* Includes the main ELF. End is exclusive and includes file-backed data. */
+XXDEBUG_API int xxdebug_visit_linux_modules(xxdebug *debugger, xxdebug_image_fn visit, void *user);
+/* As above, also reports the first executable mapping for code navigation. */
+typedef void (*xxdebug_module_fn)(void *user, const char *path, uint64_t base, uint64_t end, uint64_t code);
+XXDEBUG_API int xxdebug_visit_linux_modules_ex(xxdebug *debugger, xxdebug_module_fn visit, void *user);
 XXDEBUG_API uint64_t xxdebug_pid(const xxdebug *debugger);
 /* Thread of the last reported event. */
 XXDEBUG_API uint64_t xxdebug_current_thread(const xxdebug *debugger);

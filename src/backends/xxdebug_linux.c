@@ -231,7 +231,7 @@ static void lx_open_mem(lx_state *st)
 /* Observe changes to executable file mappings at mapping syscall exits.
  * No syscall tracing or maps scans when both module stops are disabled. */
 typedef struct lx_image {
-    uint64_t base, end;
+    uint64_t base, end, code;
     char *path;
 } lx_image;
 
@@ -253,12 +253,11 @@ static int lx_has_image(const xxdebug_vec *v, uint64_t base, const char *path)
     return 0;
 }
 
-static int lx_scan_images(lx_state *st, xxdebug_event *event)
+static int lx_read_images(lx_state *st, xxdebug_vec *result, int full)
 {
     char path[64], line[PATH_MAX + 256];
     xxdebug_vec now;
     FILE *fp;
-    int kind = 0, pass;
     snprintf(path, sizeof(path), "/proc/%d/maps", (int)st->pid);
     fp = fopen(path, "r");
     if (!fp) return 0;
@@ -269,17 +268,54 @@ static int lx_scan_images(lx_state *st, xxdebug_event *event)
         lx_image *m;
         int pos = 0;
         if (sscanf(line, "%llx-%llx %4s %llx %*s %*s %n", &start, &end, perms, &offset, &pos) != 4 ||
-            !pos || perms[2] != 'x' || line[pos] != '/' || start < offset) continue;
+            !pos || line[pos] != '/' || start < offset) continue;
         file = line + pos;
         file[strcspn(file, "\n")] = 0;
-        if (!strcmp(file, st->exe_path) || lx_has_image(&now, start - offset, file)) continue;
+        /* Maps are ordered. Include later data/RELRO mappings of the same
+         * file in the displayed span, but keep the event baseline unchanged. */
+        if (full && now.count && offset) {
+            lx_image *last = XXDEBUG_VEC_AT(&now, lx_image, now.count - 1);
+            if (!strcmp(last->path, file) && (start == last->end || start - offset == last->base)) {
+                last->end = end;
+                continue;
+            }
+        }
+        if (perms[2] != 'x' || (!full && !strcmp(file, st->exe_path)) || lx_has_image(&now, start - offset, file)) continue;
         m = xxdebug_vec_push(&now);
         if (!m || !(m->path = xxdebug_strdup(file))) goto failed;
         m->base = start - offset;
+        m->code = start;
         m->end = end;
     }
     if (ferror(fp)) goto failed;
     fclose(fp);
+    *result = now;
+    return 1;
+failed:
+    fclose(fp);
+    lx_free_images(&now);
+    return 0;
+}
+
+int xxdebug_linux_images(void *state, xxdebug_image_fn visit, void *user, int full, xxdebug_module_fn extended)
+{
+    xxdebug_vec images;
+    size_t i;
+    if (!lx_read_images(state, &images, full)) return 0;
+    for (i = 0; i < images.count; ++i) {
+        const lx_image *m = XXDEBUG_VEC_AT(&images, lx_image, i);
+        if (extended) extended(user, m->path, m->base, m->end, m->code);
+        else visit(user, m->path, m->base, m->end);
+    }
+    lx_free_images(&images);
+    return 1;
+}
+
+static int lx_scan_images(lx_state *st, xxdebug_event *event)
+{
+    xxdebug_vec now;
+    int kind = 0, pass;
+    if (!lx_read_images(st, &now, 0)) return 0;
     for (pass = 0; event && pass < 2 && !kind; ++pass) {
         xxdebug_vec *from = pass ? &now : &st->images;
         xxdebug_vec *to = pass ? &st->images : &now;
@@ -300,10 +336,6 @@ static int lx_scan_images(lx_state *st, xxdebug_event *event)
     lx_free_images(&st->images);
     st->images = now;
     return kind != 0;
-failed:
-    fclose(fp);
-    lx_free_images(&now);
-    return 0;
 }
 
 static int lx_mapping_changed(lx_state *st, pid_t tid)
