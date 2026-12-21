@@ -224,10 +224,10 @@ static void lx_open_mem(lx_state *st)
     st->mem_io = xx_io_process_open((uint64_t)st->pid);
 }
 
-static int lx_setoptions(pid_t tid, int launched)
+static int lx_setoptions(pid_t tid, int exitkill)
 {
     long options = PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC;
-    if (launched) options |= PTRACE_O_EXITKILL;
+    if (exitkill) options |= PTRACE_O_EXITKILL;
     return (int)ptrace(PTRACE_SETOPTIONS, tid, NULL, (void *)options);
 }
 
@@ -381,7 +381,7 @@ static xxdebug_status lx_launch(void *state, const xxdebug_launch_options *opts)
         errno = child_errno != 0 ? child_errno : ECHILD;
         return os_fail(st);
     }
-    if (lx_setoptions(pid, 1) != 0) {
+    if (lx_setoptions(pid, !(opts->flags & XXDEBUG_LAUNCH_NO_EXITKILL)) != 0) {
         kill(pid, SIGKILL);
         waitpid(pid, &status, __WALL);
         return os_fail(st);

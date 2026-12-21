@@ -55,6 +55,8 @@ typedef struct {
 } xxdebug_module;
 
 struct xxdebug {
+    xxdebug_x86_profile profile;
+    int att_syntax;
     const xxdebug_backend *backend;
     void *state;
     xxdebug_callbacks callbacks;
@@ -1740,6 +1742,14 @@ xxdebug_status xxdebug_list_breakpoints(const xxdebug *debugger, xxdebug_breakpo
 /*  Disassembly and extras                                                  */
 /* ------------------------------------------------------------------------ */
 
+xxdebug_status xxdebug_set_x86_disassembly(xxdebug *debugger, xxdebug_x86_profile profile, int att_syntax)
+{
+    if (!debugger || profile < XXDEBUG_X86_GENERIC || profile > XXDEBUG_X86_ZEN4) return XXDEBUG_E_INVALID_ARGUMENT;
+    debugger->profile = profile;
+    debugger->att_syntax = !!att_syntax;
+    return XXDEBUG_OK;
+}
+
 xxdebug_status xxdebug_disassemble(xxdebug *debugger, uint64_t address, xxdebug_mode mode, char *text, size_t text_size, uint32_t *length)
 {
     uint8_t code[16];
@@ -1818,8 +1828,23 @@ xxdebug_status xxdebug_disassemble(xxdebug *debugger, uint64_t address, xxdebug_
     memset(&instruction, 0, sizeof(instruction));
     {
         cdisasm_x86_decode_flags flags;
-        int have_flags = cdisasm_x86_cpu_decode_flag_mask(CDISASM_CPU_X86, cmode, &flags) == CDISASM_STATUS_OK;
-        size = cdisasm_x86_decode(CDISASM_CPU_X86, cmode, code, got, address, have_flags ? &flags : NULL, &instruction);
+        cdisasm_x86_cpu_id cpu = CDISASM_CPU_X86;
+        if (debugger->profile == XXDEBUG_X86_SKYLAKE) cpu = CDISASM_CPU_SKYLAKE;
+        if (debugger->profile == XXDEBUG_X86_ZEN4) cpu = CDISASM_CPU_AMD_ZEN_4;
+        int have_flags = cdisasm_x86_cpu_decode_flag_mask(cpu, cmode, &flags) == CDISASM_STATUS_OK;
+        size = cdisasm_x86_decode(cpu, cmode, code, got, address, have_flags ? &flags : NULL, &instruction);
+        /* Some generated instructions use exact ISA bits instead of family bits.
+         * Check the decoded groups to keep generic profiles generation-independent. */
+        if (size && debugger->profile == XXDEBUG_X86_INTEL) {
+            static const cdisasm_x86_group_id amd_groups[] = {
+                CDISASM_X86_GROUP_SVM, CDISASM_X86_GROUP_3DNOW, CDISASM_X86_GROUP_3DNOW_EXT,
+                CDISASM_X86_GROUP_XOP, CDISASM_X86_GROUP_FMA4, CDISASM_X86_GROUP_SSE4A
+            };
+            for (size_t i = 0; i < sizeof(amd_groups) / sizeof(*amd_groups); ++i)
+                if (cdisasm_instruction_has_x86_group(&instruction, amd_groups[i])) size = 0;
+        } else if (size && debugger->profile == XXDEBUG_X86_AMD && cdisasm_instruction_has_x86_group(&instruction, CDISASM_X86_GROUP_VMX)) {
+            size = 0;
+        }
     }
     if (size == 0 && got >= 4 && code[0] == 0xF3 && code[1] == 0x0F && code[2] == 0x1E && (code[3] == 0xFA || code[3] == 0xFB)) {
         /* CET markers are not in the decoder's tables. */
@@ -1844,7 +1869,7 @@ xxdebug_status xxdebug_disassemble(xxdebug *debugger, uint64_t address, xxdebug_
         return XXDEBUG_OK;
     }
     if (text != NULL && text_size != 0) {
-        cdisasm_x86_format_mode(&instruction, cmode, CDISASM_FORMAT_SYNTAX_X86_INTEL, text, text_size);
+        cdisasm_x86_format_mode(&instruction, cmode, debugger->att_syntax ? CDISASM_FORMAT_SYNTAX_X86_ATT : CDISASM_FORMAT_SYNTAX_X86_INTEL, text, text_size);
     }
     if (length != NULL) *length = size;
     return XXDEBUG_OK;

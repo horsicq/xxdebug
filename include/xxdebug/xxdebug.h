@@ -425,6 +425,7 @@ typedef uint32_t xxdebug_launch_flags;
 #define XXDEBUG_LAUNCH_CAPTURE_OUTPUT                                        \
     UINT32_C(4)                                   /* emulator: OUTPUT events \
                                                      instead of host stdout */
+#define XXDEBUG_LAUNCH_NO_EXITKILL UINT32_C(16) /* Linux: omit PTRACE_O_EXITKILL */
 #define XXDEBUG_LAUNCH_REDIRECT_STDIO UINT32_C(8) /* native POSIX: child-only stdio descriptors */
 
 typedef struct xxdebug_launch_options {
@@ -698,7 +699,14 @@ XXDEBUG_API xxdebug_status xxdebug_get_breakpoint(const xxdebug *debugger, uint3
 /* Fills up to capacity entries and reports the total count. */
 XXDEBUG_API xxdebug_status xxdebug_list_breakpoints(const xxdebug *debugger, xxdebug_breakpoint *breakpoints, size_t capacity, size_t *count);
 
-/* Disassemble one instruction (x86 Intel or ARM canonical syntax, including
+typedef enum xxdebug_x86_profile {
+    XXDEBUG_X86_GENERIC, XXDEBUG_X86_INTEL, XXDEBUG_X86_AMD, XXDEBUG_X86_SKYLAKE, XXDEBUG_X86_ZEN4
+} xxdebug_x86_profile;
+
+/* Display only. Does not change stepping or emulator instruction support. */
+XXDEBUG_API xxdebug_status xxdebug_set_x86_disassembly(xxdebug *debugger, xxdebug_x86_profile profile, int att_syntax);
+
+/* Disassemble one instruction (x86 Intel/AT&T or ARM canonical syntax, including
  * ARM64e pointer authentication). mode 0 uses the current thread's mode.
  * Returns the instruction length in *length. */
 XXDEBUG_API xxdebug_status xxdebug_disassemble(xxdebug *debugger, uint64_t address, xxdebug_mode mode, char *text, size_t text_size, uint32_t *length);
