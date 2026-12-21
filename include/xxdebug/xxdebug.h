@@ -301,6 +301,7 @@ typedef uint32_t xxdebug_event_kind;
 #define XXDEBUG_EVENT_EXCEPTION UINT32_C(11)
 #define XXDEBUG_EVENT_OUTPUT UINT32_C(12)         /* debug string / console */
 #define XXDEBUG_EVENT_BREAK_IN UINT32_C(13)       /* after xxdebug_break() */
+#define XXDEBUG_EVENT_FORK UINT32_C(15) /* Linux: parent stopped, child detached */
 #define XXDEBUG_EVENT_INPUT_REQUIRED UINT32_C(14) /* emulator waits for keys */
 
 /* Portable exception classes; os_code keeps the native value (Windows
@@ -352,6 +353,9 @@ typedef struct xxdebug_event {
             int64_t exit_code;
             int signaled; /* POSIX: killed by signal exit_code  */
         } exit;
+        struct {
+            uint64_t child_pid;
+        } forked;
         struct { /* THREAD_CREATED                     */
             uint64_t start_address;
             uint64_t tls_base;
@@ -605,6 +609,8 @@ XXDEBUG_API xxdebug_status xxdebug_break(xxdebug *debugger);
 
 XXDEBUG_API int xxdebug_is_running(const xxdebug *debugger);
 XXDEBUG_API int xxdebug_has_exited(const xxdebug *debugger);
+/* Optional native Linux monitoring. Takes effect on the next resume. */
+XXDEBUG_API void xxdebug_set_linux_events(xxdebug *debugger, int forks, int modules, int exits);
 XXDEBUG_API uint64_t xxdebug_pid(const xxdebug *debugger);
 /* Thread of the last reported event. */
 XXDEBUG_API uint64_t xxdebug_current_thread(const xxdebug *debugger);

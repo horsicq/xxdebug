@@ -38,6 +38,8 @@ size_t xxdebug_io_read(struct xx_io_device *io, uint64_t address, void *buffer, 
 size_t xxdebug_io_write(struct xx_io_device *io, uint64_t address, const void *buffer, size_t size);
 
 /* Built-in optional readers keep the public backend ABI unchanged. */
+void xxdebug_linux_events(void *state, int forks, int modules, int exits);
+xxdebug_status xxdebug_restore_fork_patches(xxdebug *debugger, void *child);
 xxdebug_status xxdebug_linux_fxsave(void *state, uint64_t tid, uint8_t bytes[512]);
 xxdebug_status xxdebug_windows_fxsave(void *state, uint64_t tid, uint8_t bytes[512]);
 xxdebug_status xxdebug_emul_fxsave(void *state, uint64_t tid, uint8_t bytes[512]);

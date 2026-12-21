@@ -1355,6 +1355,37 @@ int xxdebug_has_exited(const xxdebug *debugger)
     return debugger != NULL && debugger->target == XXDEBUG_TARGET_EXITED;
 }
 
+void xxdebug_set_linux_events(xxdebug *debugger, int forks, int modules, int exits)
+{
+#ifdef XXDEBUG_HAVE_LINUX
+    if (debugger && debugger->backend == xxdebug_backend_linux())
+        xxdebug_linux_events(debugger->state, forks, modules, exits);
+#else
+    (void)debugger;
+    (void)forks;
+    (void)modules;
+    (void)exits;
+#endif
+}
+
+/* The child inherited the parent's software traps in its private image.
+ * Restore only patches still present, leaving the parent's records intact. */
+xxdebug_status xxdebug_restore_fork_patches(xxdebug *debugger, void *child)
+{
+    size_t i;
+    for (i = 0; i < debugger->breakpoints.count; ++i) {
+        xxdebug_bp_entry *bp = bp_at(debugger, i);
+        uint8_t bytes[2];
+        size_t done = 0;
+        if (!bp->inserted || bp->backend_owned || bp->pub.type != XXDEBUG_BP_SOFTWARE) continue;
+        if (debugger->backend->read_memory(child, bp->pub.address, bytes, bp->width, &done) != XXDEBUG_OK || done != bp->width ||
+            memcmp(bytes, bp->patch, bp->width)) continue;
+        if (debugger->backend->write_memory(child, bp->pub.address, bp->saved, bp->width, &done) != XXDEBUG_OK || done != bp->width)
+            return XXDEBUG_E_ACCESS;
+    }
+    return XXDEBUG_OK;
+}
+
 uint64_t xxdebug_pid(const xxdebug *debugger)
 {
     return debugger == NULL ? 0u : debugger->pid;
@@ -2290,6 +2321,7 @@ const char *xxdebug_event_name(xxdebug_event_kind kind)
         case XXDEBUG_EVENT_EXCEPTION: return "exception";
         case XXDEBUG_EVENT_OUTPUT: return "output";
         case XXDEBUG_EVENT_BREAK_IN: return "break-in";
+        case XXDEBUG_EVENT_FORK: return "fork";
         case XXDEBUG_EVENT_INPUT_REQUIRED: return "input-required";
         default: return "none";
     }

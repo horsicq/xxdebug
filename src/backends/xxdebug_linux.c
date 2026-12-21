@@ -60,6 +60,7 @@ typedef struct lx_thread {
     int sigstops_expected; /* SIGSTOPs we sent and must swallow */
     int new_thread;        /* clone child: its first stop is a SIGSTOP */
     int stepping;          /* last resumed with PTRACE_SINGLESTEP */
+    int exit_reported; /* PTRACE_EVENT_EXIT already delivered */
     int zombie;            /* exiting; only its exit status is left */
     int deliver_signal;    /* signal to pass on the next resume */
 } lx_thread;
@@ -77,6 +78,9 @@ typedef struct lx_state {
     volatile sig_atomic_t break_requested;
     pid_t event_tid;
     pid_t step_tid;      /* single-stepping thread, reported first */
+    long monitor, requested;
+    int exitkill;
+    xxdebug_vec images;
     xxdebug_vec threads; /* lx_thread */
     char exe_path[PATH_MAX];
     char event_path[PATH_MAX];
@@ -224,9 +228,135 @@ static void lx_open_mem(lx_state *st)
     st->mem_io = xx_io_process_open((uint64_t)st->pid);
 }
 
-static int lx_setoptions(pid_t tid, int exitkill)
+/* Observe changes to executable file mappings at mapping syscall exits.
+ * No syscall tracing or maps scans when both module stops are disabled. */
+typedef struct lx_image {
+    uint64_t base, end;
+    char *path;
+} lx_image;
+
+static void lx_free_images(xxdebug_vec *images)
 {
-    long options = PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC;
+    size_t i;
+    for (i = 0; i < images->count; ++i) free(XXDEBUG_VEC_AT(images, lx_image, i)->path);
+    xxdebug_vec_free(images);
+    xxdebug_vec_init(images, sizeof(lx_image));
+}
+
+static int lx_has_image(const xxdebug_vec *v, uint64_t base, const char *path)
+{
+    size_t i;
+    for (i = 0; i < v->count; ++i) {
+        lx_image *m = XXDEBUG_VEC_AT(v, lx_image, i);
+        if (m->base == base && !strcmp(m->path, path)) return 1;
+    }
+    return 0;
+}
+
+static int lx_scan_images(lx_state *st, xxdebug_event *event)
+{
+    char path[64], line[PATH_MAX + 256];
+    xxdebug_vec now;
+    FILE *fp;
+    int kind = 0, pass;
+    snprintf(path, sizeof(path), "/proc/%d/maps", (int)st->pid);
+    fp = fopen(path, "r");
+    if (!fp) return 0;
+    xxdebug_vec_init(&now, sizeof(lx_image));
+    while (fgets(line, sizeof(line), fp)) {
+        unsigned long long start, end, offset;
+        char perms[5], *file;
+        lx_image *m;
+        int pos = 0;
+        if (sscanf(line, "%llx-%llx %4s %llx %*s %*s %n", &start, &end, perms, &offset, &pos) != 4 ||
+            !pos || perms[2] != 'x' || line[pos] != '/' || start < offset) continue;
+        file = line + pos;
+        file[strcspn(file, "\n")] = 0;
+        if (!strcmp(file, st->exe_path) || lx_has_image(&now, start - offset, file)) continue;
+        m = xxdebug_vec_push(&now);
+        if (!m || !(m->path = xxdebug_strdup(file))) goto failed;
+        m->base = start - offset;
+        m->end = end;
+    }
+    if (ferror(fp)) goto failed;
+    fclose(fp);
+    for (pass = 0; event && pass < 2 && !kind; ++pass) {
+        xxdebug_vec *from = pass ? &now : &st->images;
+        xxdebug_vec *to = pass ? &st->images : &now;
+        size_t i;
+        for (i = 0; i < from->count; ++i) {
+            lx_image *m = XXDEBUG_VEC_AT(from, lx_image, i);
+            if (lx_has_image(to, m->base, m->path)) continue;
+            kind = pass ? XXDEBUG_EVENT_MODULE_LOADED : XXDEBUG_EVENT_MODULE_UNLOADED;
+            event->kind = kind;
+            event->u.module.base = m->base;
+            event->u.module.size = m->end - m->base;
+            event->u.module.mode = st->mode;
+            snprintf(st->event_path, sizeof(st->event_path), "%s", m->path);
+            event->u.module.path = st->event_path;
+            break;
+        }
+    }
+    lx_free_images(&st->images);
+    st->images = now;
+    return kind != 0;
+failed:
+    fclose(fp);
+    lx_free_images(&now);
+    return 0;
+}
+
+static int lx_mapping_changed(lx_state *st, pid_t tid)
+{
+    struct user_regs_struct r;
+    if (ptrace(PTRACE_GETREGS, tid, NULL, &r) != 0) return 0;
+#ifdef __x86_64__
+    if (st->mode == XXDEBUG_MODE_X86_64) {
+        if (r.rax >= (unsigned long long)-4095) return 0;
+        return r.orig_rax == SYS_mmap || r.orig_rax == SYS_munmap ||
+               r.orig_rax == SYS_mprotect || r.orig_rax == SYS_mremap;
+    }
+    unsigned nr = (unsigned)r.orig_rax, result = (unsigned)r.rax;
+#else
+    (void)st;
+    unsigned nr = r.orig_eax, result = r.eax;
+#endif
+    /* i386 mmap, mmap2, munmap, mprotect and mremap. */
+    return result < (unsigned)-4095 && (nr == 90 || nr == 192 || nr == 91 || nr == 125 || nr == 163);
+}
+
+void xxdebug_linux_events(void *state, int forks, int modules, int exits)
+{
+    lx_state *st = state;
+    st->requested = (forks ? PTRACE_O_TRACEFORK : 0) | (modules ? PTRACE_O_TRACESYSGOOD : 0) |
+                    (exits ? PTRACE_O_TRACEEXIT : 0);
+}
+
+static int lx_cont(const lx_state *st)
+{
+    return st->monitor & PTRACE_O_TRACESYSGOOD ? PTRACE_SYSCALL : PTRACE_CONT;
+}
+
+static int lx_detach_fork(lx_state *st, pid_t parent, unsigned long *child)
+{
+    int status;
+    pid_t got;
+    lx_state copy = {0};
+    if (ptrace(PTRACE_GETEVENTMSG, parent, NULL, child) != 0 || !*child) return -1;
+    do got = waitpid((pid_t)*child, &status, __WALL); while (got < 0 && errno == EINTR);
+    if (got < 0) return -1;
+    if (!WIFSTOPPED(status)) return 0;
+    copy.pid = copy.event_tid = got;
+    copy.owner = st->owner;
+    xxdebug_status restored = xxdebug_restore_fork_patches(st->owner, &copy);
+    if (ptrace(PTRACE_DETACH, got, NULL, NULL) < 0 && errno != ESRCH) return -1;
+    if (restored != XXDEBUG_OK) { errno = EIO; return -1; }
+    return 0;
+}
+
+static int lx_setoptions(pid_t tid, int exitkill, long monitor)
+{
+    long options = PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC | monitor;
     if (exitkill) options |= PTRACE_O_EXITKILL;
     return (int)ptrace(PTRACE_SETOPTIONS, tid, NULL, (void *)options);
 }
@@ -248,6 +378,8 @@ static void lx_reset(lx_state *st)
 {
     if (st->mem_io) xx_io_close(st->mem_io);
     st->mem_io = NULL;
+    lx_free_images(&st->images);
+    st->monitor = st->exitkill = 0;
     st->threads.count = 0;
     st->pid = 0;
     st->exited = 0;
@@ -381,7 +513,8 @@ static xxdebug_status lx_launch(void *state, const xxdebug_launch_options *opts)
         errno = child_errno != 0 ? child_errno : ECHILD;
         return os_fail(st);
     }
-    if (lx_setoptions(pid, !(opts->flags & XXDEBUG_LAUNCH_NO_EXITKILL)) != 0) {
+    st->exitkill = !(opts->flags & XXDEBUG_LAUNCH_NO_EXITKILL);
+    if (lx_setoptions(pid, st->exitkill, 0) != 0) {
         kill(pid, SIGKILL);
         waitpid(pid, &status, __WALL);
         return os_fail(st);
@@ -440,7 +573,7 @@ static xxdebug_status lx_attach(void *state, uint64_t pid64)
                 t->pending_status = status;
                 t->sigstops_expected = 1;
             }
-            lx_setoptions(tid, 0);
+            lx_setoptions(tid, 0, 0);
             progress = 1;
         }
         closedir(dir);
@@ -463,9 +596,13 @@ static xxdebug_status lx_detach(void *state)
 
     for (i = 0; i < st->threads.count; ++i) {
         lx_thread *t = XXDEBUG_VEC_AT(&st->threads, lx_thread, i);
-        int sig = t->has_pending && WIFSTOPPED(t->pending_status) && WSTOPSIG(t->pending_status) != SIGSTOP && WSTOPSIG(t->pending_status) != SIGTRAP
+        int sig = t->has_pending && WIFSTOPPED(t->pending_status) && WSTOPSIG(t->pending_status) != SIGSTOP && WSTOPSIG(t->pending_status) != (SIGTRAP | 0x80) && WSTOPSIG(t->pending_status) != SIGTRAP
                       ? WSTOPSIG(t->pending_status)
                       : 0;
+        if (t->has_pending && (t->pending_status >> 16) == PTRACE_EVENT_FORK) {
+            unsigned long child = 0;
+            lx_detach_fork(st, t->tid, &child);
+        }
         ptrace(PTRACE_DETACH, t->tid, NULL, (void *)(long)sig);
     }
     lx_reset(st);
@@ -492,10 +629,23 @@ static xxdebug_status lx_terminate(void *state, int exit_code)
     (void)exit_code;
     if (st->pid == 0 || st->exited) return XXDEBUG_E_STATE;
     kill(st->pid, SIGKILL);
+    /* TRACEEXIT can stop even a killed tracee before final reap. */
+    if (st->monitor & PTRACE_O_TRACEEXIT) {
+        size_t i;
+        for (i = 0; i < st->threads.count; ++i) {
+            pid_t tid = XXDEBUG_VEC_AT(&st->threads, lx_thread, i)->tid;
+            if (tid == st->pid) continue;
+            do {
+                got = waitpid(tid, &status, __WALL);
+                if (got == tid && WIFSTOPPED(status)) ptrace(PTRACE_CONT, tid, NULL, NULL);
+            } while ((got < 0 && errno == EINTR) || (got == tid && WIFSTOPPED(status)));
+        }
+    }
     /* Drain until the thread-group leader is reaped. */
     for (;;) {
         got = waitpid(st->pid, &status, __WALL);
         if (got == st->pid && (WIFEXITED(status) || WIFSIGNALED(status))) break;
+        if (got == st->pid && WIFSTOPPED(status)) ptrace(PTRACE_CONT, got, NULL, NULL);
         if (got < 0 && errno != EINTR) break;
     }
     lx_reap_all(st);
@@ -687,7 +837,9 @@ static int lx_decode(lx_state *st, pid_t tid, int status, xxdebug_event *event)
             event->u.exit.signaled = signaled;
             return 1;
         }
+        int reported = t && t->exit_reported;
         lx_remove(st, tid);
+        if (reported) return 0;
         event->kind = XXDEBUG_EVENT_THREAD_EXITED;
         event->u.exit.exit_code = code;
         event->u.exit.signaled = signaled;
@@ -699,6 +851,33 @@ static int lx_decode(lx_state *st, pid_t tid, int status, xxdebug_event *event)
     sig = WSTOPSIG(status);
     ptrace_event = status >> 16;
 
+    if (sig == (SIGTRAP | 0x80)) {
+        if ((st->monitor & PTRACE_O_TRACESYSGOOD) && lx_mapping_changed(st, tid) && lx_scan_images(st, event)) {
+            lx_fill_regs_ip(st, tid, &event->address);
+            return 1;
+        }
+        if (ptrace(lx_cont(st), tid, NULL, NULL) < 0 && errno != ESRCH) return -1;
+        t->stopped = 0;
+        return 0;
+    }
+    /* Stop before a joining thread can return and exit the whole process. */
+    if (ptrace_event == PTRACE_EVENT_EXIT && tid != st->pid) {
+        unsigned long code = 0;
+        ptrace(PTRACE_GETEVENTMSG, tid, NULL, &code);
+        event->kind = XXDEBUG_EVENT_THREAD_EXITED;
+        event->u.exit.signaled = WIFSIGNALED(code);
+        event->u.exit.exit_code = WIFSIGNALED(code) ? WTERMSIG(code) : WEXITSTATUS(code);
+        t->exit_reported = 1;
+        return 1;
+    }
+    if (ptrace_event == PTRACE_EVENT_FORK) {
+        unsigned long child = 0;
+        if (lx_detach_fork(st, tid, &child) < 0) return -1;
+        event->kind = XXDEBUG_EVENT_FORK;
+        event->u.forked.child_pid = child;
+        lx_fill_regs_ip(st, tid, &event->address);
+        return 1;
+    }
     if (ptrace_event == PTRACE_EVENT_CLONE) {
         unsigned long child = 0;
         lx_thread *nt;
@@ -724,6 +903,7 @@ static int lx_decode(lx_state *st, pid_t tid, int status, xxdebug_event *event)
         if (t != NULL) t->stopped = 1;
         lx_open_mem(st);
         lx_refresh_image(st);
+        if (st->monitor & PTRACE_O_TRACESYSGOOD) lx_scan_images(st, NULL);
         event->tid = (uint64_t)st->pid;
         event->kind = XXDEBUG_EVENT_MODULE_LOADED;
         event->address = st->entry;
@@ -737,7 +917,7 @@ static int lx_decode(lx_state *st, pid_t tid, int status, xxdebug_event *event)
     }
     if (ptrace_event != 0) {
         /* Unrequested ptrace event: just keep going. */
-        ptrace(PTRACE_CONT, tid, NULL, NULL);
+        ptrace(lx_cont(st), tid, NULL, NULL);
         t->stopped = 0;
         return 0;
     }
@@ -745,7 +925,7 @@ static int lx_decode(lx_state *st, pid_t tid, int status, xxdebug_event *event)
         if (t->new_thread) {
             /* Initial stop of a new clone. */
             t->new_thread = 0;
-            ptrace(PTRACE_CONT, tid, NULL, NULL);
+            ptrace(lx_cont(st), tid, NULL, NULL);
             t->stopped = 0;
             return 0;
         }
@@ -753,7 +933,7 @@ static int lx_decode(lx_state *st, pid_t tid, int status, xxdebug_event *event)
             /* Our own stop request arriving late: resume exactly as before,
              * re-issuing an interrupted single step. */
             --t->sigstops_expected;
-            ptrace(t->stepping ? PTRACE_SINGLESTEP : PTRACE_CONT, tid, NULL, NULL);
+            ptrace(t->stepping ? PTRACE_SINGLESTEP : lx_cont(st), tid, NULL, NULL);
             t->stopped = 0;
             return 0;
         }
@@ -918,7 +1098,11 @@ static xxdebug_status lx_wait_event(void *state, xxdebug_event *event, uint32_t 
             }
         }
         memset(event, 0, sizeof(*event));
-        if (lx_decode(st, tid, status, event)) {
+        int decoded = lx_decode(st, tid, status, event);
+        if (decoded < 0) return os_fail(st);
+        if (!decoded && timeout_ms != XXDEBUG_INFINITE && lx_now_ms() - start >= (long)timeout_ms)
+            return XXDEBUG_E_TIMEOUT;
+        if (decoded) {
             st->event_tid = (pid_t)event->tid;
             if (event->kind != XXDEBUG_EVENT_PROCESS_EXITED) {
                 /* A new thread may still be running: THREAD_CREATED keeps
@@ -947,6 +1131,18 @@ static xxdebug_status lx_resume(void *state, xxdebug_resume_mode mode, uint64_t 
 
     if (st->pid == 0) return XXDEBUG_E_STATE;
     if (st->exited) return XXDEBUG_OK; /* exit already collected */
+    if (st->requested != st->monitor) {
+        for (i = 0; i < st->threads.count; ++i) {
+            lx_thread *th = XXDEBUG_VEC_AT(&st->threads, lx_thread, i);
+            if (th->stopped && !th->zombie && lx_setoptions(th->tid, st->exitkill, st->requested) < 0 && errno != ESRCH)
+                return os_fail(st);
+        }
+        if ((st->requested ^ st->monitor) & PTRACE_O_TRACESYSGOOD) {
+            if (st->requested & PTRACE_O_TRACESYSGOOD) lx_scan_images(st, NULL);
+            else lx_free_images(&st->images);
+        }
+        st->monitor = st->requested;
+    }
     if (tid == 0) tid = st->event_tid;
     t = lx_find(st, tid);
     if (mode == XXDEBUG_RESUME_STEP) {
@@ -969,7 +1165,7 @@ static xxdebug_status lx_resume(void *state, xxdebug_resume_mode mode, uint64_t 
         if (th->tid == tid && pass_exception) sig = th->deliver_signal;
         th->deliver_signal = 0;
         th->stepping = 0;
-        if (ptrace(PTRACE_CONT, th->tid, NULL, (void *)(long)sig) == 0) {
+        if (ptrace(lx_cont(st), th->tid, NULL, (void *)(long)sig) == 0) {
             th->stopped = 0;
         } else if (errno == ESRCH) {
             th->zombie = 1; /* died while stopped; exit status follows */
