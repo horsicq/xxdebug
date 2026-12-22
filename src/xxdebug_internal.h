@@ -11,6 +11,20 @@
 int xxdebug_format_log(xxdebug *debugger, uint64_t tid, const char *text, char *line, char error[128], size_t *offset);
 int xxdebug_condition_matches(xxdebug *debugger, uint64_t tid, const char *text, char error[128]);
 
+/* Group monitoring never uses the exclusive step-over slot. */
+#define XXDEBUG_RESUME_MONITOR 2u
+typedef struct xxdebug_step_sample {
+    uint64_t address;
+    uint32_t data_id, size;
+    int write;
+} xxdebug_step_sample;
+
+int xxdebug_monitor_pages(xxdebug *d, uint64_t base, uint64_t size);
+int xxdebug_linux_page_mode(void *state);
+void xxdebug_monitor_capture(xxdebug *d, uint64_t tid, xxdebug_step_sample *sample);
+void xxdebug_monitor_retry(xxdebug *d, uint64_t tid, const xxdebug_step_sample *sample);
+int xxdebug_monitor_candidate(xxdebug *d, const xxdebug_event *event, const xxdebug_step_sample *sample);
+
 /* Small helpers shared by the backends. */
 
 /* Growable array of plain structs. */

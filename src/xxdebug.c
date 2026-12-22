@@ -1,6 +1,7 @@
 /* Copyright (c) 2026 hors<horsicq@gmail.com> */
 
 #include "xxdebug_internal.h"
+#include "backends/xxdebug_pages_protocol.h"
 
 #include <cdisasm/cdisasm.h>
 #include <cdisasm/cdisasm_format.h>
@@ -87,6 +88,11 @@ struct xxdebug {
     uint64_t stepover_address;
     int stepover_software;
     xxdebug_resume_mode stepover_then;
+    struct {
+        uint64_t tid;
+        xxdebug_step_sample sample;
+        int running, data;
+    } monitor;
     int user_step_pending;
     uint64_t user_step_tid;
     volatile int break_requested;
@@ -556,6 +562,11 @@ static int hw_free_slot(xxdebug *debugger)
 /*  Breakpoint placement                                                    */
 /* ------------------------------------------------------------------------ */
 
+static int bp_is_monitored(xxdebug_bp_type type)
+{
+    return type >= XXDEBUG_BP_TRACE && type <= XXDEBUG_BP_MEMORY_ACCESS;
+}
+
 static xxdebug_status bp_arm(xxdebug *debugger, xxdebug_bp_entry *bp)
 {
     if (bp->backend_owned) {
@@ -564,7 +575,7 @@ static xxdebug_status bp_arm(xxdebug *debugger, xxdebug_bp_entry *bp)
     if (bp->pub.type == XXDEBUG_BP_SOFTWARE) {
         return target_created(debugger) ? sw_insert(debugger, bp) : XXDEBUG_OK;
     }
-    return hw_apply_all(debugger);
+    return bp_is_monitored(bp->pub.type) ? XXDEBUG_OK : hw_apply_all(debugger);
 }
 
 static xxdebug_status bp_disarm(xxdebug *debugger, xxdebug_bp_entry *bp)
@@ -580,7 +591,8 @@ static xxdebug_status bp_disarm(xxdebug *debugger, xxdebug_bp_entry *bp)
 
 static int bp_is_execute(xxdebug_bp_type type)
 {
-    return type == XXDEBUG_BP_SOFTWARE || type == XXDEBUG_BP_HW_EXECUTE || type == XXDEBUG_BP_HIDDEN;
+    return type == XXDEBUG_BP_SOFTWARE || type == XXDEBUG_BP_HW_EXECUTE || type == XXDEBUG_BP_HIDDEN ||
+           type == XXDEBUG_BP_TRACE || type == XXDEBUG_BP_MEMORY_EXECUTE;
 }
 
 static int bp_is_hidden(xxdebug_bp_type type)
@@ -594,9 +606,14 @@ xxdebug_status xxdebug_get_breakpoint_support(xxdebug *debugger, uint64_t tid, x
     xxdebug_mode mode;
     int own;
     if (support) memset(support, 0, sizeof(*support));
-    if (!debugger || !support || type < XXDEBUG_BP_SOFTWARE || type > XXDEBUG_BP_HIDDEN_ACCESS) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (!debugger || !support || type < XXDEBUG_BP_SOFTWARE || type > XXDEBUG_BP_MEMORY_ACCESS) return XXDEBUG_E_INVALID_ARGUMENT;
     caps = debugger->backend->caps;
     own = (caps & XXDEBUG_CAP_OWN_BREAKPOINTS) != 0;
+    if (bp_is_monitored(type)) {
+        if (!(caps & XXDEBUG_CAP_STEP_POINTS) || own) return XXDEBUG_E_UNSUPPORTED;
+        support->sizes = bp_is_execute(type) ? 1u : 1u | 2u | 4u | 8u;
+        return XXDEBUG_OK;
+    }
     if (bp_is_hidden(type)) {
         if (!own || !(caps & XXDEBUG_CAP_HIDDEN_BREAKPOINTS) || (type != XXDEBUG_BP_HIDDEN && !(caps & XXDEBUG_CAP_HIDDEN_DATA_BREAKPOINTS)))
             return XXDEBUG_E_UNSUPPORTED;
@@ -681,7 +698,7 @@ static xxdebug_status bp_prepare(xxdebug *debugger, xxdebug_bp_type type, uint64
     if (bp_is_execute(type) && size == 0) size = 1u;
     if ((size != 1u && size != 2u && size != 4u && size != 8u) || !(support.sizes & size)) return XXDEBUG_E_INVALID_ARGUMENT;
     if ((uint64_t)(size - 1u) > UINT64_MAX - address || (support.aligned && (address & (uint64_t)(size - 1u)))) return XXDEBUG_E_INVALID_ARGUMENT;
-    if (!own && type != XXDEBUG_BP_SOFTWARE) {
+    if (!own && type != XXDEBUG_BP_SOFTWARE && !bp_is_monitored(type)) {
         slot = old && old->hw_slot >= 0 ? old->hw_slot : hw_free_slot(debugger);
         if (slot < 0) return XXDEBUG_E_NO_RESOURCES;
     }
@@ -846,6 +863,7 @@ static void reset_target(xxdebug *debugger)
     debugger->break_requested = 0;
     debugger->parked_tid = 0;
     debugger->attached = 0;
+    memset(&debugger->monitor, 0, sizeof(debugger->monitor));
     debugger->moribund_count = 0;
     debugger->moribund_next = 0;
     xxdebug_forget_modules(debugger);
@@ -939,6 +957,108 @@ xxdebug_status xxdebug_terminate(xxdebug *debugger, int exit_code)
 /*  Resume                                                                  */
 /* ------------------------------------------------------------------------ */
 
+/* Capture addresses before the instruction can overwrite a base/index
+ * register. Publish the access only on its successful single-step stop. */
+static int monitor_reg(const xxdebug_x86_regs *regs, unsigned id, uint64_t next, uint64_t *value, unsigned *bits)
+{
+    if (!id) *value = 0;
+    else if (id == CDISASM_X86_REG_RIP) *value = next;
+    else if (id == CDISASM_X86_REG_EIP) { *value = next; *bits = 32; }
+    else if (id >= CDISASM_X86_REG_RAX && id <= CDISASM_X86_REG_R15) *value = regs->gpr[id - CDISASM_X86_REG_RAX];
+    else if (id >= CDISASM_X86_REG_EAX && id <= CDISASM_X86_REG_R15D) {
+        *value = regs->gpr[id - CDISASM_X86_REG_EAX];
+        *bits = 32;
+    } else if (id >= CDISASM_X86_REG_AX && id <= CDISASM_X86_REG_R15W) {
+        *value = regs->gpr[id - CDISASM_X86_REG_AX];
+        *bits = 16;
+    } else return 0;
+    return 1;
+}
+
+void xxdebug_monitor_capture(xxdebug *d, uint64_t tid, xxdebug_step_sample *sample)
+{
+    memset(sample, 0, sizeof(*sample));
+    if (!d->monitor.data) return;
+    xxdebug_x86_regs regs;
+    uint8_t bytes[15];
+    size_t got = 0;
+    if (xxdebug_get_regs(d, tid, &regs) != XXDEBUG_OK) return;
+    (void)xxdebug_read_memory(d, regs.pc, bytes, sizeof(bytes), &got);
+    if (!got) return;
+    cdisasm_mode mode = regs.mode == XXDEBUG_MODE_X86_64 ? CDISASM_X86_MODE_64 : CDISASM_X86_MODE_32;
+    cdisasm_x86_instruction ins = {0};
+    cdisasm_x86_decode_flags flags;
+    int have = cdisasm_x86_cpu_decode_flag_mask(CDISASM_CPU_X86, mode, &flags) == CDISASM_STATUS_OK;
+    uint32_t len = cdisasm_x86_decode(CDISASM_CPU_X86, mode, bytes, got, regs.pc, have ? &flags : NULL, &ins);
+    if (!len || len > got || ins.name_id == CDISASM_X86_NAME_LEA) return;
+    for (unsigned i = 0; i < ins.operand_count; ++i) {
+        const cdisasm_opcode *op = &ins.opcode[i];
+        if (op->type != CDISASM_OPERAND_MEMORY || !op->access || !op->size || op->size == CDISASM_X86_OPERAND_SIZE_VARIABLE) continue;
+        unsigned bits = regs.mode == XXDEBUG_MODE_X86_64 ? 64 : 32;
+        uint64_t base, index;
+        if (!monitor_reg(&regs, op->base_reg, regs.pc + len, &base, &bits) ||
+            !monitor_reg(&regs, op->index_reg, regs.pc + len, &index, &bits)) continue;
+        uint64_t address = base + index * op->scale + op->imm;
+        if (op->flags & CDISASM_OPERAND_FLAG_HAS_ADDRESS) address = op->address;
+        if (bits < 64) address &= (UINT64_C(1) << bits) - 1;
+        if (op->segment_reg == CDISASM_X86_REG_FS) address += regs.seg_base[XXDEBUG_X86_FS];
+        if (op->segment_reg == CDISASM_X86_REG_GS) address += regs.seg_base[XXDEBUG_X86_GS];
+        for (size_t j = 0; j < d->breakpoints.count; ++j) {
+            const xxdebug_breakpoint *bp = &bp_at(d, j)->pub;
+            if (!bp->enabled || bp->type < XXDEBUG_BP_MEMORY_READ || bp->type > XXDEBUG_BP_MEMORY_ACCESS) continue;
+            if (bp->type == XXDEBUG_BP_MEMORY_READ && !(op->access & CDISASM_OPERAND_ACCESS_READ)) continue;
+            if (bp->type == XXDEBUG_BP_MEMORY_WRITE && !(op->access & CDISASM_OPERAND_ACCESS_WRITE)) continue;
+            if (address <= bp->address ? bp->address - address >= op->size : address - bp->address >= bp->size) continue;
+            sample->data_id = bp->id;
+            sample->address = address;
+            sample->size = op->size;
+            sample->write = !!(op->access & CDISASM_OPERAND_ACCESS_WRITE);
+            return;
+        }
+    }
+}
+
+/* Use page protection only when the entire enabled set can be covered.
+ * A mixed Trace session still needs every instruction. */
+int xxdebug_monitor_pages(xxdebug *d, uint64_t base, uint64_t size)
+{
+    int command = 0;
+    for (size_t i = 0; i < d->breakpoints.count; ++i) {
+        const xxdebug_breakpoint *bp = &bp_at(d, i)->pub;
+        if (!bp->enabled || !bp_is_monitored(bp->type)) continue;
+        if (bp_is_execute(bp->type) || bp->size > size || bp->address - base > size - bp->size) return 0;
+        if (bp->type != XXDEBUG_BP_MEMORY_WRITE) command = XXPAGE_ACCESS;
+        else if (!command) command = XXPAGE_WRITE;
+    }
+    return command;
+}
+
+int xxdebug_uses_page_breakpoints(const xxdebug *d)
+{
+#ifdef XXDEBUG_HAVE_LINUX
+    if (d && d->backend == xxdebug_backend_linux()) return xxdebug_linux_page_mode(d->state) != 0;
+#else
+    (void)d;
+#endif
+    return 0;
+}
+
+static void monitor_prepare(xxdebug *d, uint64_t tid, xxdebug_resume_mode *mode)
+{
+    memset(&d->monitor, 0, sizeof(d->monitor));
+    if (!(d->backend->caps & XXDEBUG_CAP_STEP_POINTS)) return;
+    for (size_t i = 0; i < d->breakpoints.count; ++i) {
+        const xxdebug_breakpoint *bp = &bp_at(d, i)->pub;
+        if (!bp->enabled || !bp_is_monitored(bp->type)) continue;
+        d->monitor.tid = tid;
+        if (!bp_is_execute(bp->type)) d->monitor.data = 1;
+    }
+    if (d->monitor.tid && *mode == XXDEBUG_RESUME_CONTINUE) {
+        d->monitor.running = 1;
+        *mode = XXDEBUG_RESUME_STEP;
+    }
+}
+
 static xxdebug_status do_resume(xxdebug *debugger, xxdebug_resume_mode mode, uint64_t tid, int pass)
 {
     xxdebug_x86_regs regs;
@@ -950,11 +1070,16 @@ static xxdebug_status do_resume(xxdebug *debugger, xxdebug_resume_mode mode, uin
         if (bp_at(debugger, i)->inserted == 2) return XXDEBUG_E_STATE;
     if (tid == 0) tid = debugger->current_tid;
     if (!debugger->last_was_exception) pass = 0;
+    monitor_prepare(debugger, tid, &mode);
 
     if (debugger->stepover_active) {
         /* Another event was reported while a breakpoint is lifted for a
          * step-over: only the stepping thread may run until it completes;
          * the requested mode applies afterwards. */
+        if (debugger->monitor.tid) {
+            debugger->monitor.tid = debugger->stepover_tid;
+            xxdebug_monitor_capture(debugger, debugger->stepover_tid, &debugger->monitor.sample);
+        }
         if (mode == XXDEBUG_RESUME_STEP && tid == debugger->stepover_tid) {
             debugger->stepover_then = XXDEBUG_RESUME_STEP;
             debugger->user_step_pending = 1;
@@ -998,6 +1123,8 @@ static xxdebug_status do_resume(xxdebug *debugger, xxdebug_resume_mode mode, uin
         debugger->stepover_software = bp->pub.type == XXDEBUG_BP_SOFTWARE;
         debugger->stepover_then = mode;
         mode = XXDEBUG_RESUME_STEP;
+    } else if (debugger->monitor.running) {
+        mode = XXDEBUG_RESUME_MONITOR;
     } else if (mode == XXDEBUG_RESUME_STEP) {
         debugger->user_step_pending = 1;
         debugger->user_step_tid = tid;
@@ -1006,6 +1133,8 @@ static xxdebug_status do_resume(xxdebug *debugger, xxdebug_resume_mode mode, uin
         debugger->user_step_pending = 1;
         debugger->user_step_tid = tid;
     }
+    if (mode == XXDEBUG_RESUME_STEP && debugger->monitor.tid)
+        xxdebug_monitor_capture(debugger, tid, &debugger->monitor.sample);
     status = debugger->backend->resume(debugger->state, mode, tid, pass);
     if (status == XXDEBUG_OK) {
         if (mode != XXDEBUG_RESUME_STEP || tid == debugger->parked_tid) debugger->parked_tid = 0;
@@ -1132,6 +1261,56 @@ static void report_hit(xxdebug *debugger, xxdebug_bp_entry *bp, xxdebug_event *e
     }
 }
 
+void xxdebug_monitor_retry(xxdebug *d, uint64_t tid, const xxdebug_step_sample *sample)
+{
+    d->monitor.tid = tid;
+    d->monitor.sample = *sample;
+}
+
+static xxdebug_bp_entry *monitor_at_pc(xxdebug *d, uint64_t pc)
+{
+    for (size_t i = 0; i < d->breakpoints.count; ++i) {
+        xxdebug_bp_entry *bp = bp_at(d, i);
+        if (bp->pub.enabled && (bp->pub.type == XXDEBUG_BP_TRACE || bp->pub.type == XXDEBUG_BP_MEMORY_EXECUTE) &&
+            bp->pub.address == pc) return bp;
+    }
+    return NULL;
+}
+
+/* Called before the Linux all-stop barrier. Only evaluate conditions and
+ * log expressions in monitor_hit, once all peers have stopped. */
+int xxdebug_monitor_candidate(xxdebug *d, const xxdebug_event *event, const xxdebug_step_sample *sample)
+{
+    xxdebug_bp_entry *hit = sample->data_id ? bp_find_id(d, sample->data_id, NULL) : NULL;
+    if (!hit || !hit->pub.enabled || hit->pub.type < XXDEBUG_BP_MEMORY_READ || hit->pub.type > XXDEBUG_BP_MEMORY_ACCESS)
+        hit = NULL;
+    if (!hit && !monitor_at_pc(d, event->address)) return 0;
+    d->monitor.tid = event->tid;
+    d->monitor.sample = *sample;
+    if (!hit) d->monitor.sample.data_id = 0;
+    return 1;
+}
+
+static int monitor_hit(xxdebug *d, xxdebug_event *event)
+{
+    xxdebug_bp_entry *hit = NULL;
+    if (d->monitor.sample.data_id) hit = bp_find_id(d, d->monitor.sample.data_id, NULL);
+    if (hit) {
+        event->kind = XXDEBUG_EVENT_WATCHPOINT;
+        memset(&event->u, 0, sizeof(event->u));
+        event->u.breakpoint.data_address = d->monitor.sample.address;
+        event->u.breakpoint.data_size = d->monitor.sample.size;
+        event->u.breakpoint.is_write = d->monitor.sample.write;
+    } else {
+        hit = monitor_at_pc(d, event->address);
+        if (!hit) return 0;
+        event->kind = XXDEBUG_EVENT_BREAKPOINT;
+        memset(&event->u, 0, sizeof(event->u));
+    }
+    report_hit(d, hit, event);
+    return 1;
+}
+
 /* Returns 1 when the event is reported to the user, 0 when it was consumed
  * and the target resumed again. */
 static int translate(xxdebug *debugger, xxdebug_event *event)
@@ -1205,7 +1384,7 @@ static int translate(xxdebug *debugger, xxdebug_event *event)
                     /* Own-breakpoint backends retire old-image trap records
                      * before reporting exec; never restore them into the
                      * replacement image. Keep every public entry disabled. */
-                    if (bp->pub.type == XXDEBUG_BP_SOFTWARE || bp_is_hidden(bp->pub.type)) bp->pub.enabled = 0;
+                    if (bp->pub.type == XXDEBUG_BP_SOFTWARE || bp_is_hidden(bp->pub.type) || bp_is_monitored(bp->pub.type)) bp->pub.enabled = 0;
                 }
                 debugger->mode = event->u.module.mode;
                 debugger->stepover_active = 0;
@@ -1305,11 +1484,27 @@ xxdebug_status xxdebug_wait_event(xxdebug *debugger, xxdebug_event *event, uint3
         status = debugger->backend->wait_event(debugger->state, event, timeout_ms);
         if (status != XXDEBUG_OK) return status;
         debugger->target = XXDEBUG_TARGET_STOPPED;
-        int stepping = debugger->user_step_pending && debugger->user_step_tid == event->tid;
+        int monitoring = debugger->monitor.tid && debugger->monitor.tid == event->tid;
+        int running = monitoring && debugger->monitor.running;
+        int stepping = !running && debugger->user_step_pending && debugger->user_step_tid == event->tid;
         debugger->skip_condition = 0;
         debugger->condition_error[0] = 0;
         if (translate(debugger, event)) {
             xxdebug_x86_regs regs;
+            if (monitoring && event->kind == XXDEBUG_EVENT_SINGLE_STEP && !debugger->skip_condition &&
+                !debugger->condition_error[0] && !monitor_hit(debugger, event) && running) {
+                /* Return to the poller between instructions so Pause and End
+                 * stay responsive. Synchronous clients wait for a real stop. */
+                if (debugger->break_requested) {
+                    debugger->break_requested = 0;
+                    event->kind = XXDEBUG_EVENT_BREAK_IN;
+                } else {
+                    status = do_resume(debugger, XXDEBUG_RESUME_CONTINUE, event->tid, 0);
+                    if (status != XXDEBUG_OK) return status;
+                    if (timeout_ms != XXDEBUG_INFINITE) return XXDEBUG_E_TIMEOUT;
+                    continue;
+                }
+            }
             if (event->kind == XXDEBUG_EVENT_PROCESS_EXITED) {
                 debugger->target = XXDEBUG_TARGET_EXITED;
             } else if ((debugger->backend->caps & XXDEBUG_CAP_OWN_BREAKPOINTS) == 0 &&
@@ -1404,6 +1599,11 @@ xxdebug_status xxdebug_run(xxdebug *debugger)
 int xxdebug_is_running(const xxdebug *debugger)
 {
     return debugger != NULL && debugger->target == XXDEBUG_TARGET_RUNNING;
+}
+
+int xxdebug_is_monitoring_steps(const xxdebug *debugger)
+{
+    return xxdebug_is_running(debugger) && debugger->monitor.running && !xxdebug_uses_page_breakpoints(debugger);
 }
 
 int xxdebug_has_exited(const xxdebug *debugger)

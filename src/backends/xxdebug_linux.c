@@ -14,6 +14,7 @@
  * the exception and only sends a signal).
  */
 #include "../xxdebug_internal.h"
+#include "xxdebug_pages_protocol.h"
 
 #include <xxfclib/io/xx_io.h>
 
@@ -59,6 +60,8 @@ typedef struct lx_thread {
     int pending_status;
     int sigstops_expected; /* SIGSTOPs we sent and must swallow */
     int new_thread;        /* clone child: its first stop is a SIGSTOP */
+    xxdebug_step_sample sample; /* belongs to this TID until its stop is decoded */
+    int monitored;
     int stepping;          /* last resumed with PTRACE_SINGLESTEP */
     int exit_reported; /* PTRACE_EVENT_EXIT already delivered */
     int zombie;            /* exiting; only its exit status is left */
@@ -78,6 +81,11 @@ typedef struct lx_state {
     volatile sig_atomic_t break_requested;
     pid_t event_tid;
     pid_t step_tid;      /* single-stepping thread, reported first */
+    size_t poll_next;
+    int group_step;
+    pid_t service, page_retry;
+    uint64_t mailbox, page_base, page_length;
+    unsigned guard;
     long monitor, requested;
     int exitkill;
     xxdebug_vec images;
@@ -420,6 +428,9 @@ static void lx_reset(lx_state *st)
     st->exit_pending = 0;
     st->break_requested = 0;
     st->step_tid = 0;
+    st->group_step = 0;
+    st->poll_next = 0;
+    st->page_retry = st->service = st->guard = 0;
 }
 
 static xxdebug_status lx_launch(void *state, const xxdebug_launch_options *opts)
@@ -621,11 +632,14 @@ static xxdebug_status lx_attach(void *state, uint64_t pid64)
     return XXDEBUG_OK;
 }
 
+static int lx_restore_guard(lx_state *st);
+
 static xxdebug_status lx_detach(void *state)
 {
     lx_state *st = (lx_state *)state;
     size_t i;
 
+    if (!lx_restore_guard(st)) return os_fail(st);
     for (i = 0; i < st->threads.count; ++i) {
         lx_thread *t = XXDEBUG_VEC_AT(&st->threads, lx_thread, i);
         int sig = t->has_pending && WIFSTOPPED(t->pending_status) && WSTOPSIG(t->pending_status) != SIGSTOP && WSTOPSIG(t->pending_status) != (SIGTRAP | 0x80) && WSTOPSIG(t->pending_status) != SIGTRAP
@@ -718,11 +732,15 @@ static pid_t lx_poll(lx_state *st, int *status)
 {
     size_t i;
     for (i = 0; i < st->threads.count; ++i) {
-        lx_thread *t = XXDEBUG_VEC_AT(&st->threads, lx_thread, i);
+        lx_thread *t = XXDEBUG_VEC_AT(&st->threads, lx_thread, (st->poll_next + i) % st->threads.count);
         pid_t got;
-        if (t->stopped && !t->zombie) continue;
+        if (t->stopped && !t->zombie && t->tid != st->service) continue;
         got = waitpid(t->tid, status, __WALL | WNOHANG);
-        if (got == t->tid) return got;
+        if (got == t->tid) {
+            /* A busy leader must not starve a runnable worker. */
+            st->poll_next = (st->poll_next + i + 1) % st->threads.count;
+            return got;
+        }
     }
     return 0;
 }
@@ -759,7 +777,7 @@ static void lx_stop_others(lx_state *st, pid_t except)
         lx_thread *t = XXDEBUG_VEC_AT(&st->threads, lx_thread, i);
         if (t->tid == except || t->stopped) continue;
         if (!t->new_thread) {
-            if (lx_tgkill(st->pid, t->tid, SIGSTOP) == 0) ++t->sigstops_expected;
+            if (!t->sigstops_expected && lx_tgkill(st->pid, t->tid, SIGSTOP) == 0) ++t->sigstops_expected;
         } else {
             t->new_thread = 0;
             ++t->sigstops_expected; /* its initial clone SIGSTOP */
@@ -798,17 +816,18 @@ static void lx_stop_others(lx_state *st, pid_t except)
     } while (remaining != 0);
 }
 
-static void lx_fill_regs_ip(lx_state *st, pid_t tid, uint64_t *ip)
+static int lx_fill_regs_ip(lx_state *st, pid_t tid, uint64_t *ip)
 {
     struct user_regs_struct regs;
     *ip = 0;
-    if (ptrace(PTRACE_GETREGS, tid, NULL, &regs) != 0) return;
+    if (ptrace(PTRACE_GETREGS, tid, NULL, &regs) != 0) return 0;
 #if defined(__x86_64__)
     *ip = regs.rip;
 #else
     *ip = (uint32_t)regs.eip;
 #endif
     (void)st;
+    return 1;
 }
 
 static uint64_t lx_peek_dr(pid_t tid, int index)
@@ -841,6 +860,131 @@ static void lx_exception_from_signal(xxdebug_event *event, int sig, const siginf
     }
 }
 
+static long lx_now_ms(void);
+
+/* A cooperating target parks its page service at a queued, self-directed
+ * SIGTRAP. Only an explicit registration from that thread is accepted. */
+static int lx_page_signal(pid_t tid, pid_t pid, uint64_t mailbox)
+{
+    siginfo_t info;
+    return ptrace(PTRACE_GETSIGINFO, tid, NULL, &info) == 0 && info.si_signo == SIGTRAP &&
+           info.si_code == SI_QUEUE && info.si_pid == pid && (uintptr_t)info.si_value.sival_ptr == mailbox;
+}
+
+static int lx_page_command(lx_state *st, unsigned command)
+{
+    pid_t tid = st->service;
+    if (!tid) return 0;
+    uintptr_t slot = st->mailbox + offsetof(xxpage_message, command);
+    /* The protocol writes only the command word of the registered mailbox. */
+    if (ptrace(PTRACE_POKEDATA, tid, (void *)slot, (void *)(uintptr_t)command) < 0 ||
+        ptrace(PTRACE_CONT, tid, NULL, NULL) < 0) return 0;
+    long start = lx_now_ms();
+    int status;
+    for (;;) {
+        pid_t got = waitpid(tid, &status, __WALL | WNOHANG);
+        if (got == tid) break;
+        if (got < 0 && errno != EINTR) return 0;
+        if (lx_now_ms() - start > 1000) { errno = ETIMEDOUT; return 0; }
+        lx_sleep_ms(0);
+    }
+    if (!WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP || !lx_page_signal(tid, st->pid, st->mailbox)) {
+        errno = EPROTO;
+        return 0;
+    }
+    uint32_t err = 0;
+    if (xxdebug_io_read((struct xx_io_device *)st->mem_io, st->mailbox + offsetof(xxpage_message, error), &err, sizeof(err)) != sizeof(err)) return 0;
+    if (err) { errno = (int)err; return 0; }
+    st->guard = command == XXPAGE_RESTORE ? 0 : command;
+    return 1;
+}
+
+static int lx_registered_rw(lx_state *st, uint64_t base, uint64_t length)
+{
+    char path[64], line[1024];
+    snprintf(path, sizeof(path), "/proc/%d/maps", st->pid);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    unsigned long long lo, hi;
+    char perms[5];
+    int ok = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "%llx-%llx %4s", &lo, &hi, perms) == 3 && lo <= base && hi >= base + length) {
+            ok = !strcmp(perms, "rw-p");
+            break;
+        }
+    }
+    fclose(f);
+    return ok;
+}
+
+static int lx_register_service(lx_state *st, pid_t tid, const siginfo_t *info)
+{
+    if (st->service || st->attached || info->si_code != SI_QUEUE || info->si_pid != st->pid || tid == st->pid) return 0;
+    char path[96], name[32] = {0};
+    snprintf(path, sizeof(path), "/proc/%d/task/%d/comm", st->pid, tid);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    int match = fgets(name, sizeof(name), f) && !strcmp(name, XXDEBUG_PAGE_SERVICE "\n");
+    fclose(f);
+    if (!match) return 0;
+    uintptr_t mailbox = (uintptr_t)info->si_value.sival_ptr;
+    xxpage_message msg;
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0 || mailbox > UINTPTR_MAX - sizeof(msg) || mailbox % sizeof(long) ||
+        !lx_registered_rw(st, mailbox, sizeof(msg)) ||
+        xxdebug_io_read((struct xx_io_device *)st->mem_io, mailbox, &msg, sizeof(msg)) != sizeof(msg) ||
+        msg.magic != XXDEBUG_PAGE_MAGIC || !msg.base || !msg.length || msg.length > UINTPTR_MAX - msg.base ||
+        msg.base % page || msg.length % page || !lx_registered_rw(st, msg.base, msg.length) ||
+        (mailbox < msg.base + msg.length && msg.base < mailbox + sizeof(msg))) return 0;
+    st->service = tid;
+    st->mailbox = mailbox;
+    st->page_base = msg.base;
+    st->page_length = msg.length;
+    return lx_page_command(st, XXPAGE_RESTORE) ? 1 : -1;
+}
+
+static int lx_guard_fault(lx_state *st, pid_t tid)
+{
+    siginfo_t info;
+    uint64_t ip;
+    if (!st->guard || ptrace(PTRACE_GETSIGINFO, tid, NULL, &info) < 0 ||
+        info.si_signo != SIGSEGV || info.si_code != SEGV_ACCERR ||
+        (uintptr_t)info.si_addr - st->page_base >= st->page_length) return 0;
+    /* The original mapping was not executable. Never consume a real NX fault. */
+    return lx_fill_regs_ip(st, tid, &ip) && ip - st->page_base >= st->page_length;
+}
+
+static int lx_restore_guard(lx_state *st)
+{
+    if (!st->guard) return 1;
+    lx_thread *leader = lx_find(st, st->pid);
+    /* Siblings can fault on the same page before the all-stop barrier.
+     * Their instructions have not executed. Retry them on the next Run. */
+    for (size_t i = 0; i < st->threads.count; ++i) {
+        lx_thread *t = XXDEBUG_VEC_AT(&st->threads, lx_thread, i);
+        if (t->has_pending && WIFSTOPPED(t->pending_status) && WSTOPSIG(t->pending_status) == SIGSEGV &&
+            lx_guard_fault(st, t->tid)) t->has_pending = 0;
+    }
+    if (lx_page_command(st, XXPAGE_RESTORE)) return 1;
+    /* exit_group can reap the address space before the last worker exit.
+     * Keep polling the dying service for its final wait status. */
+    if (leader && leader->zombie && errno == ESRCH) {
+        lx_thread *service = lx_find(st, st->service);
+        if (service) service->zombie = 1;
+        st->guard = st->service = 0;
+        return 1;
+    }
+    return 0;
+}
+
+int xxdebug_linux_page_mode(void *state)
+{
+    lx_state *st = state;
+    if (!st->service || st->exited) return 0;
+    return xxdebug_monitor_pages(st->owner, st->page_base, st->page_length);
+}
+
 /*
  * Turn one wait status into an event. Returns 1 when an event was produced,
  * 0 when the status was consumed internally (the thread may have been
@@ -869,6 +1013,10 @@ static int lx_decode(lx_state *st, pid_t tid, int status, xxdebug_event *event)
             return 1;
         }
         int reported = t && t->exit_reported;
+        if (tid == st->service) {
+            st->page_retry = st->service = st->guard = 0;
+            reported = 1;
+        }
         lx_remove(st, tid);
         if (reported) return 0;
         event->kind = XXDEBUG_EVENT_THREAD_EXITED;
@@ -893,6 +1041,13 @@ static int lx_decode(lx_state *st, pid_t tid, int status, xxdebug_event *event)
         return 0;
     }
     /* Stop before a joining thread can return and exit the whole process. */
+    if (ptrace_event == PTRACE_EVENT_EXIT && tid == st->service) {
+        t->exit_reported = 1;
+        t->stopped = 0;
+        st->guard = st->service = 0;
+        ptrace(PTRACE_CONT, tid, NULL, NULL);
+        return 0;
+    }
     if (ptrace_event == PTRACE_EVENT_EXIT && tid != st->pid) {
         unsigned long code = 0;
         ptrace(PTRACE_GETEVENTMSG, tid, NULL, &code);
@@ -924,6 +1079,7 @@ static int lx_decode(lx_state *st, pid_t tid, int status, xxdebug_event *event)
         return 1;
     }
     if (ptrace_event == PTRACE_EVENT_EXEC) {
+        st->page_retry = st->service = st->guard = 0;
         /* Every other thread is gone; the leader now carries the image. */
         size_t i;
         for (i = 0; i < st->threads.count;) {
@@ -979,17 +1135,35 @@ static int lx_decode(lx_state *st, pid_t tid, int status, xxdebug_event *event)
     if (sig == SIGTRAP) {
         siginfo_t info;
         int have_info;
+        uint64_t ip;
+        /* exit_group can invalidate a queued step before we decode it.
+         * Reap the exit instead of synthesizing a trap at IP - 1. */
+        if (!lx_fill_regs_ip(st, tid, &ip) && errno == ESRCH) {
+            t->zombie = 1;
+            return 0;
+        }
         memset(&info, 0, sizeof(info));
         have_info = ptrace(PTRACE_GETSIGINFO, tid, NULL, &info) == 0;
+        if (!have_info && errno == ESRCH) {
+            t->zombie = 1;
+            return 0;
+        }
+        if (have_info && info.si_code == SI_QUEUE) {
+            int registered = lx_register_service(st, tid, &info);
+            if (registered) return registered > 0 ? 0 : -1;
+        }
         if (have_info && (info.si_code == SI_KERNEL || info.si_code == TRAP_BRKPT)) {
-            uint64_t ip;
-            lx_fill_regs_ip(st, tid, &ip);
             /* Linux can report a completed syscall step as TRAP_BRKPT.
              * Check the instruction ending at IP before classifying it as
              * ICEBP. Neither F1 nor an INT3 encoding ends in 05 or 80. */
             if (was_stepping && info.si_code == TRAP_BRKPT && ip >= sizeof(long)) {
+                errno = 0;
                 unsigned long word = (unsigned long)ptrace(PTRACE_PEEKDATA, tid,
                                                            (void *)(uintptr_t)(ip - sizeof(long)), NULL);
+                if (errno == ESRCH) {
+                    t->zombie = 1;
+                    return 0;
+                }
                 unsigned opcode = (unsigned)(word >> ((sizeof(word) - 2) * 8));
                 if (opcode == 0x050f || opcode == 0x80cd) {
                     event->kind = XXDEBUG_EVENT_SINGLE_STEP;
@@ -1011,7 +1185,7 @@ static int lx_decode(lx_state *st, pid_t tid, int status, xxdebug_event *event)
             event->kind = XXDEBUG_EVENT_SINGLE_STEP;
             event->u.step.dr6 = lx_peek_dr(tid, 6);
             if (info.si_code == TRAP_TRACE) event->u.step.dr6 |= UINT64_C(0x4000); /* DR6.BS */
-            lx_fill_regs_ip(st, tid, &event->address);
+            event->address = ip;
             return 1;
         }
         if (!have_info || info.si_code > 0) {
@@ -1021,13 +1195,13 @@ static int lx_decode(lx_state *st, pid_t tid, int status, xxdebug_event *event)
             if ((dr6 & UINT64_C(0x400F)) != 0) {
                 event->kind = XXDEBUG_EVENT_SINGLE_STEP;
                 event->u.step.dr6 = dr6;
-                lx_fill_regs_ip(st, tid, &event->address);
+                event->address = ip;
                 return 1;
             }
         }
         t->deliver_signal = sig;
         lx_exception_from_signal(event, sig, &info);
-        lx_fill_regs_ip(st, tid, &event->address);
+        event->address = ip;
         return 1;
     }
     {
@@ -1055,6 +1229,23 @@ static long lx_now_ms(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+/* Keep at most one instruction in flight per thread. A blocking syscall
+ * in one tracee must not prevent a peer from waking it. */
+static xxdebug_status lx_run_thread(lx_state *st, lx_thread *t, int sig)
+{
+    t->monitored = st->group_step && !t->exit_reported;
+    t->stepping = t->monitored;
+    if (t->monitored) xxdebug_monitor_capture(st->owner, t->tid, &t->sample);
+    if (ptrace(t->monitored ? PTRACE_SINGLESTEP : lx_cont(st), t->tid, NULL, (void *)(long)sig) == 0) {
+        t->stopped = 0;
+    } else if (errno == ESRCH) {
+        t->zombie = 1;
+    } else {
+        return os_fail(st);
+    }
+    return XXDEBUG_OK;
 }
 
 static xxdebug_status lx_wait_event(void *state, xxdebug_event *event, uint32_t timeout_ms)
@@ -1097,7 +1288,11 @@ static xxdebug_status lx_wait_event(void *state, xxdebug_event *event, uint32_t 
         /* A single step (usually a breakpoint step-over) completes before
          * anything else is reported, so no other thread runs or reports
          * while an INT3 is lifted. */
-        if (stepping != NULL && !stepping->stopped && stepping->stepping) {
+        if (stepping && stepping->has_pending) {
+            tid = stepping->tid;
+            status = stepping->pending_status;
+            stepping->has_pending = 0;
+        } else if (stepping != NULL && !stepping->stopped && stepping->stepping) {
             pid_t got = waitpid(stepping->tid, &status, __WALL | WNOHANG);
             if (got == stepping->tid) {
                 tid = got;
@@ -1146,6 +1341,58 @@ static xxdebug_status lx_wait_event(void *state, xxdebug_event *event, uint32_t 
         memset(event, 0, sizeof(*event));
         int decoded = lx_decode(st, tid, status, event);
         if (decoded < 0) return os_fail(st);
+        if (decoded && event->kind == XXDEBUG_EVENT_EXCEPTION && event->u.exception.os_code == SIGSEGV &&
+            lx_guard_fault(st, tid)) {
+            /* Open the data pages only while every other tracee is parked.
+             * Retry exactly one instruction. A second fault is genuine. */
+            lx_stop_others(st, tid);
+            if (!lx_restore_guard(st)) return os_fail(st);
+            lx_thread *t = lx_find(st, tid);
+            xxdebug_monitor_capture(st->owner, tid, &t->sample);
+            t->deliver_signal = 0;
+            if (ptrace(PTRACE_SINGLESTEP, tid, NULL, NULL) < 0) return os_fail(st);
+            t->stopped = 0;
+            t->stepping = 1;
+            t->monitored = 0;
+            st->step_tid = tid;
+            st->page_retry = tid;
+            decoded = 0;
+        } else if (decoded && st->page_retry == tid) {
+            st->page_retry = 0;
+            if (event->kind == XXDEBUG_EVENT_SINGLE_STEP) {
+                lx_thread *t = lx_find(st, tid);
+                /* Publish even an unrelated same-page access to the core
+                 * as an internal step, so it re-arms before resuming. */
+                xxdebug_monitor_retry(st->owner, tid, &t->sample);
+            }
+        }
+        if (decoded && event->kind == XXDEBUG_EVENT_SINGLE_STEP) {
+            lx_thread *t = lx_find(st, tid);
+            if (t && t->monitored && !(event->u.step.dr6 & 15u)) {
+                t->monitored = 0;
+                /* Drain queued steps with their original sample, even after
+                 * another thread hit a breakpoint or the user disabled it. */
+                int exclusive = st->step_tid == tid;
+                if ((!st->group_step && !exclusive) || !xxdebug_monitor_candidate(st->owner, event, &t->sample)) {
+                    /* A selected peer may already have completed a queued
+                     * monitor step. Honor the new Step without running peers. */
+                    xxdebug_status result = XXDEBUG_OK;
+                    if (exclusive) {
+                        if (ptrace(PTRACE_SINGLESTEP, tid, NULL, NULL) != 0) return os_fail(st);
+                        t->stepping = 1;
+                        t->stopped = 0;
+                    } else {
+                        result = lx_run_thread(st, t, 0);
+                    }
+                    if (result != XXDEBUG_OK) {
+                        lx_stop_others(st, tid);
+                        return result;
+                    }
+                    decoded = 0;
+                    idle = 0;
+                }
+            }
+        }
         if (!decoded && timeout_ms != XXDEBUG_INFINITE && lx_now_ms() - start >= (long)timeout_ms)
             return XXDEBUG_E_TIMEOUT;
         if (decoded) {
@@ -1154,6 +1401,7 @@ static xxdebug_status lx_wait_event(void *state, xxdebug_event *event, uint32_t 
                 /* A new thread may still be running: THREAD_CREATED keeps
                  * the creator as the stopped reference. */
                 lx_stop_others(st, event->kind == XXDEBUG_EVENT_THREAD_CREATED || event->kind == XXDEBUG_EVENT_THREAD_EXITED ? 0 : tid);
+                if (!lx_restore_guard(st)) return os_fail(st);
                 if (event->kind == XXDEBUG_EVENT_THREAD_CREATED) {
                     lx_thread *nt = lx_find(st, (pid_t)event->tid);
                     uint64_t ip = 0;
@@ -1189,6 +1437,15 @@ static xxdebug_status lx_resume(void *state, xxdebug_resume_mode mode, uint64_t 
         }
         st->monitor = st->requested;
     }
+    st->step_tid = 0;
+    st->group_step = mode == XXDEBUG_RESUME_MONITOR;
+    if (st->group_step) {
+        int command = xxdebug_linux_page_mode(st);
+        if (command) {
+            if (!lx_page_command(st, command)) return os_fail(st);
+            st->group_step = 0;
+        }
+    }
     if (tid == 0) tid = st->event_tid;
     t = lx_find(st, tid);
     if (mode == XXDEBUG_RESUME_STEP) {
@@ -1196,7 +1453,11 @@ static xxdebug_status lx_resume(void *state, xxdebug_resume_mode mode, uint64_t 
         if (t == NULL) return XXDEBUG_E_NOT_FOUND;
         sig = pass_exception ? t->deliver_signal : 0;
         t->deliver_signal = 0;
-        if (t->has_pending) return XXDEBUG_OK; /* reported next */
+        if (t->has_pending) {
+            st->step_tid = tid;
+            return XXDEBUG_OK;
+        }
+        t->monitored = 0;
         if (!t->stopped) return XXDEBUG_OK;    /* step still in flight */
         if (ptrace(PTRACE_SINGLESTEP, tid, NULL, (void *)(long)sig) != 0) return os_fail(st);
         t->stopped = 0;
@@ -1207,16 +1468,14 @@ static xxdebug_status lx_resume(void *state, xxdebug_resume_mode mode, uint64_t 
     for (i = 0; i < st->threads.count; ++i) {
         lx_thread *th = XXDEBUG_VEC_AT(&st->threads, lx_thread, i);
         int sig = 0;
-        if (!th->stopped || th->has_pending || th->zombie) continue;
+        if (th->tid == st->service || !th->stopped || th->has_pending || th->zombie) continue;
         if (th->tid == tid && pass_exception) sig = th->deliver_signal;
         th->deliver_signal = 0;
-        th->stepping = 0;
-        if (ptrace(lx_cont(st), th->tid, NULL, (void *)(long)sig) == 0) {
-            th->stopped = 0;
-        } else if (errno == ESRCH) {
-            th->zombie = 1; /* died while stopped; exit status follows */
-        } else {
-            return os_fail(st);
+        xxdebug_status result = lx_run_thread(st, th, sig);
+        if (result != XXDEBUG_OK) {
+            lx_stop_others(st, 0);
+            (void)lx_restore_guard(st);
+            return result;
         }
     }
     return XXDEBUG_OK;
@@ -1476,7 +1735,7 @@ static xxdebug_status lx_list_threads(void *state, uint64_t *tids, size_t capaci
 
     for (i = 0; i < st->threads.count; ++i) {
         lx_thread *t = XXDEBUG_VEC_AT(&st->threads, lx_thread, i);
-        if (t->new_thread) continue; /* not stopped/usable yet */
+        if (t->new_thread || t->tid == st->service) continue; /* not an application thread */
         if (tids != NULL && n < capacity) tids[n] = (uint64_t)t->tid;
         ++n;
     }
@@ -1486,7 +1745,7 @@ static xxdebug_status lx_list_threads(void *state, uint64_t *tids, size_t capaci
 
 static const xxdebug_backend lx_backend = {XXDEBUG_BACKEND_ABI,
                                            "linux-ptrace",
-                                           XXDEBUG_CAP_ATTACH | XXDEBUG_CAP_THREADS | XXDEBUG_CAP_DEBUG_REGS | XXDEBUG_CAP_BREAK_IN | XXDEBUG_CAP_SOFTWARE_ENCODINGS,
+                                           XXDEBUG_CAP_ATTACH | XXDEBUG_CAP_THREADS | XXDEBUG_CAP_DEBUG_REGS | XXDEBUG_CAP_BREAK_IN | XXDEBUG_CAP_SOFTWARE_ENCODINGS | XXDEBUG_CAP_STEP_POINTS,
                                            lx_open,
                                            lx_close,
                                            lx_launch,

@@ -241,6 +241,13 @@ typedef uint32_t xxdebug_bp_type;
 #define XXDEBUG_BP_HIDDEN_READ UINT32_C(7)
 #define XXDEBUG_BP_HIDDEN_WRITE UINT32_C(8)
 #define XXDEBUG_BP_HIDDEN_ACCESS UINT32_C(9)
+/* Native Linux x86 instruction monitoring. Data hits describe decoded
+ * operands of a completed instruction, not page-permission faults. */
+#define XXDEBUG_BP_TRACE UINT32_C(10)
+#define XXDEBUG_BP_MEMORY_EXECUTE UINT32_C(11)
+#define XXDEBUG_BP_MEMORY_READ UINT32_C(12)
+#define XXDEBUG_BP_MEMORY_WRITE UINT32_C(13)
+#define XXDEBUG_BP_MEMORY_ACCESS UINT32_C(14)
 
 /* sizes is the OR of literal supported byte counts: 1 | 2 | 4 | 8.
  * aligned means that data addresses must be naturally aligned to size. */
@@ -475,6 +482,7 @@ typedef uint32_t xxdebug_caps;
 #define XXDEBUG_CAP_READ_BREAKPOINTS UINT32_C(0x200)        /* owned HW read-only checks; requires DATA_BREAKPOINTS */
 #define XXDEBUG_CAP_HIDDEN_DATA_BREAKPOINTS UINT32_C(0x400) /* owned hidden read/write/read-write; requires HIDDEN_BREAKPOINTS */
 #define XXDEBUG_CAP_HW_EXECUTE_BREAKPOINTS UINT32_C(0x800)  /* owned HW execution checks */
+#define XXDEBUG_CAP_STEP_POINTS UINT32_C(0x2000) /* per-thread instruction monitoring, native x86 */
 #define XXDEBUG_CAP_SOFTWARE_ENCODINGS UINT32_C(0x1000)     /* native x86 core patches; verified origin metadata */
 
 typedef uint32_t xxdebug_resume_mode;
@@ -608,6 +616,10 @@ XXDEBUG_API xxdebug_status xxdebug_step(xxdebug *debugger, uint64_t tid);
 XXDEBUG_API xxdebug_status xxdebug_break(xxdebug *debugger);
 
 XXDEBUG_API int xxdebug_is_running(const xxdebug *debugger);
+/* Whether the next native Run can use a target-registered data range. */
+XXDEBUG_API int xxdebug_uses_page_breakpoints(const xxdebug *debugger);
+/* True while Continue is advancing per-thread Memory/Trace steps. */
+XXDEBUG_API int xxdebug_is_monitoring_steps(const xxdebug *debugger);
 XXDEBUG_API int xxdebug_has_exited(const xxdebug *debugger);
 /* Optional native Linux monitoring. Takes effect on the next resume. */
 XXDEBUG_API void xxdebug_set_linux_events(xxdebug *debugger, int forks, int modules, int exits);
