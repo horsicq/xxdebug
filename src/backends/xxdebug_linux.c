@@ -661,17 +661,16 @@ static xxdebug_status lx_terminate(void *state, int exit_code)
     (void)exit_code;
     if (st->pid == 0 || st->exited) return XXDEBUG_E_STATE;
     kill(st->pid, SIGKILL);
-    /* TRACEEXIT can stop even a killed tracee before final reap. */
-    if (st->monitor & PTRACE_O_TRACEEXIT) {
-        size_t i;
-        for (i = 0; i < st->threads.count; ++i) {
-            pid_t tid = XXDEBUG_VEC_AT(&st->threads, lx_thread, i)->tid;
-            if (tid == st->pid) continue;
-            do {
-                got = waitpid(tid, &status, __WALL);
-                if (got == tid && WIFSTOPPED(status)) ptrace(PTRACE_CONT, tid, NULL, NULL);
-            } while ((got < 0 && errno == EINTR) || (got == tid && WIFSTOPPED(status)));
-        }
+    /* Linux defers the leader's final wait status while a traced sibling
+     * is still a zombie, even without TRACEEXIT. Reap only our own TIDs.
+     * With TRACEEXIT we must continue the intermediate exit stops too. */
+    for (size_t i = 0; i < st->threads.count; ++i) {
+        pid_t tid = XXDEBUG_VEC_AT(&st->threads, lx_thread, i)->tid;
+        if (tid == st->pid) continue;
+        do {
+            got = waitpid(tid, &status, __WALL);
+            if (got == tid && WIFSTOPPED(status)) ptrace(PTRACE_CONT, tid, NULL, NULL);
+        } while ((got < 0 && errno == EINTR) || (got == tid && WIFSTOPPED(status)));
     }
     /* Drain until the thread-group leader is reaped. */
     for (;;) {
