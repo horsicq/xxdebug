@@ -1107,18 +1107,25 @@ void xxdebug_monitor_capture(xxdebug *d, uint64_t tid, xxdebug_step_sample *samp
 
 /* Use page protection only when the entire enabled set can be covered.
  * A mixed Trace session still needs every instruction. */
-int xxdebug_monitor_pages(xxdebug *d, uint64_t base, uint64_t size, xxpage_plan *plan)
+int xxdebug_monitor_pages(xxdebug *d, uint64_t base, uint64_t size, xxpage_plan *plan, xxdebug_page_info *info)
 {
     int command = 0;
     if (plan) memset(plan, 0, sizeof(*plan));
     for (size_t i = 0; i < d->breakpoints.count; ++i) {
         const xxdebug_breakpoint *bp = &bp_at(d, i)->pub;
         if (!bp->enabled || !bp_is_monitored(bp->type)) continue;
-        if (bp_is_execute(bp->type) || !bp->size || !size) return 0;
+        if (bp_is_execute(bp->type)) {
+            info->reason = "Trace or execute point enabled";
+            return 0;
+        }
+        if (!bp->size || !size) return 0;
         int mode = bp->type == XXDEBUG_BP_MEMORY_WRITE ? XXPAGE_WRITE : XXPAGE_ACCESS;
         if (mode > command) command = mode;
         if (!plan) {
-            if (bp->size > size || bp->address - base > size - bp->size) return 0;
+            if (bp->size > size || bp->address - base > size - bp->size) {
+                info->reason = "Outside registered range";
+                return 0;
+            }
             continue;
         }
         /* Automatic mode uses size as the page stride. Merge overlapping
@@ -1128,7 +1135,10 @@ int xxdebug_monitor_pages(xxdebug *d, uint64_t base, uint64_t size, xxpage_plan 
         for (uint64_t index = bp->address / size; index <= last; ++index) {
             unsigned j = 0;
             while (j < plan->count && plan->address[j] != index * size) ++j;
-            if (j == XXPAGE_LIMIT) return 0;
+            if (j == XXPAGE_LIMIT) {
+                info->reason = "Page limit exceeded";
+                return 0;
+            }
             if (j == plan->count) {
                 plan->address[j] = index * size;
                 ++plan->count;
@@ -1139,14 +1149,23 @@ int xxdebug_monitor_pages(xxdebug *d, uint64_t base, uint64_t size, xxpage_plan 
     return command;
 }
 
-int xxdebug_uses_page_breakpoints(const xxdebug *d)
+int xxdebug_get_page_info(const xxdebug *d, xxdebug_page_info *info)
 {
+    if (!info) return 0;
+    info->page_count = 0;
+    info->reason = "Unsupported backend";
 #ifdef XXDEBUG_HAVE_LINUX
-    if (d && d->backend == xxdebug_backend_linux()) return xxdebug_linux_page_mode(d->state) != 0;
+    if (d && d->backend == xxdebug_backend_linux()) return xxdebug_linux_page_mode(d->state, info) != 0;
 #else
     (void)d;
 #endif
     return 0;
+}
+
+int xxdebug_uses_page_breakpoints(const xxdebug *d)
+{
+    xxdebug_page_info info;
+    return xxdebug_get_page_info(d, &info);
 }
 
 static void monitor_prepare(xxdebug *d, uint64_t tid, xxdebug_resume_mode *mode)

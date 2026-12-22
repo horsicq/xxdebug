@@ -20,8 +20,8 @@ typedef struct xxdebug_step_sample {
 } xxdebug_step_sample;
 
 struct xxpage_plan;
-int xxdebug_monitor_pages(xxdebug *d, uint64_t base, uint64_t size, struct xxpage_plan *plan);
-int xxdebug_linux_page_mode(void *state);
+int xxdebug_monitor_pages(xxdebug *d, uint64_t base, uint64_t size, struct xxpage_plan *plan, xxdebug_page_info *info);
+int xxdebug_linux_page_mode(void *state, xxdebug_page_info *info);
 void xxdebug_monitor_capture(xxdebug *d, uint64_t tid, xxdebug_step_sample *sample);
 void xxdebug_monitor_retry(xxdebug *d, uint64_t tid, const xxdebug_step_sample *sample);
 int xxdebug_monitor_candidate(xxdebug *d, const xxdebug_event *event, const xxdebug_step_sample *sample);

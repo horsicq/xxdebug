@@ -89,7 +89,7 @@ typedef struct lx_state {
     uint64_t mailbox, page_base, page_length;
     uint64_t auto_base, auto_length, service_stack, service_size;
     xxpage_plan pages, armed;
-    int auto_requested;
+    int auto_requested, auto_enabled;
     unsigned guard;
     long monitor, requested;
     int exitkill;
@@ -460,7 +460,7 @@ static void lx_reset(lx_state *st)
     st->pid = 0;
     st->exited = 0;
     st->attached = 0;
-    st->auto_requested = 0;
+    st->auto_requested = st->auto_enabled = 0;
     st->auto_base = st->auto_length = 0;
     st->initial_pending = 0;
     st->exit_pending = 0;
@@ -589,7 +589,8 @@ static xxdebug_status lx_launch(void *state, const xxdebug_launch_options *opts)
     }
     char runtime[PATH_MAX + 32];
     char **child_env = NULL;
-    if ((opts->flags & XXDEBUG_LAUNCH_AUTO_PAGES) && lx_auto_runtime(path, runtime, sizeof(runtime))) {
+    st->auto_enabled = !!(opts->flags & XXDEBUG_LAUNCH_AUTO_PAGES);
+    if (st->auto_enabled && lx_auto_runtime(path, runtime, sizeof(runtime))) {
         extern char **environ;
         size_t count = 0;
         while (environ[count]) ++count;
@@ -1138,15 +1139,36 @@ static int lx_restore_guard(lx_state *st)
     return 0;
 }
 
-int xxdebug_linux_page_mode(void *state)
+int xxdebug_linux_page_mode(void *state, xxdebug_page_info *info)
 {
     lx_state *st = state;
-    if (!st->service || st->exited) return 0;
-    if (st->guard) return st->guard; /* The active page is no longer RW. */
-    if (!st->auto_base) return xxdebug_monitor_pages(st->owner, st->page_base, st->page_length, NULL);
+    info->page_count = 0;
+    if (!st->service || st->exited) {
+        if (st->exited) info->reason = "Process exited";
+        else if (st->attached) info->reason = "Attached session";
+        else if (!st->auto_enabled) info->reason = "Page helper disabled";
+        else if (!st->auto_requested) info->reason = "Page helper unavailable";
+        else info->reason = "Waiting for page helper";
+        return 0;
+    }
     long page = sysconf(_SC_PAGESIZE);
+    info->reason = "Page size unavailable";
     if (page <= 0) return 0;
-    int command = xxdebug_monitor_pages(st->owner, 0, page, &st->pages);
+    if (st->guard) {
+        info->page_count = st->auto_base ? st->armed.count : st->page_length / page;
+        info->reason = NULL;
+        return st->guard;
+    }
+    info->reason = "No active data points";
+    if (!st->auto_base) {
+        int command = xxdebug_monitor_pages(st->owner, st->page_base, st->page_length, NULL, info);
+        if (command) {
+            info->page_count = st->page_length / page;
+            info->reason = NULL;
+        }
+        return command;
+    }
+    int command = xxdebug_monitor_pages(st->owner, 0, page, &st->pages, info);
     if (!command) return 0;
 
     /* Validate the whole plan against one snapshot while peers are stopped.
@@ -1154,6 +1176,7 @@ int xxdebug_linux_page_mode(void *state)
     char path[64], line[4096];
     snprintf(path, sizeof(path), "/proc/%d/maps", st->pid);
     FILE *f = fopen(path, "r");
+    info->reason = "Memory map unavailable";
     if (!f) return 0;
     unsigned matched = 0;
     while (fgets(line, sizeof(line), f)) {
@@ -1173,7 +1196,13 @@ int xxdebug_linux_page_mode(void *state)
         }
     }
     fclose(f);
-    return matched == st->pages.count ? command : 0;
+    if (matched != st->pages.count) {
+        info->reason = "Unsupported memory mapping";
+        return 0;
+    }
+    info->page_count = matched;
+    info->reason = NULL;
+    return command;
 }
 
 /*
@@ -1631,7 +1660,8 @@ static xxdebug_status lx_resume(void *state, xxdebug_resume_mode mode, uint64_t 
     st->step_tid = 0;
     st->group_step = mode == XXDEBUG_RESUME_MONITOR;
     if (st->group_step) {
-        int command = xxdebug_linux_page_mode(st);
+        xxdebug_page_info info;
+        int command = xxdebug_linux_page_mode(st, &info);
         if (command) {
             if (st->auto_base) st->page_length = (uint64_t)sysconf(_SC_PAGESIZE);
             if (!lx_page_command(st, command)) return os_fail(st);

@@ -617,6 +617,13 @@ XXDEBUG_API xxdebug_status xxdebug_step(xxdebug *debugger, uint64_t tid);
 XXDEBUG_API xxdebug_status xxdebug_break(xxdebug *debugger);
 
 XXDEBUG_API int xxdebug_is_running(const xxdebug *debugger);
+/* Snapshot for the next Run. A fallback reason is a static string, or NULL
+ * when mprotect is available. The count excludes duplicate pages. */
+typedef struct xxdebug_page_info {
+    uint64_t page_count;
+    const char *reason;
+} xxdebug_page_info;
+XXDEBUG_API int xxdebug_get_page_info(const xxdebug *debugger, xxdebug_page_info *info);
 /* Whether the next native Run can use a target-registered data range. */
 XXDEBUG_API int xxdebug_uses_page_breakpoints(const xxdebug *debugger);
 /* True while Continue is advancing per-thread Memory/Trace steps. */
