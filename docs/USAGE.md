@@ -257,6 +257,24 @@ breakpoint table. Frontends that create a fresh debugger start fresh.
 Policies are core-managed and use the existing native/emulator hit paths.
 These policy helpers keep the public breakpoint record layout unchanged.
 
+### Linux file-backed software breakpoints
+
+When a native Linux target stops, the core checks tracked software patches
+against the backing device, inode, file offset and trap bytes. This covers
+unloading and reloading shared objects between visible stops. During
+single-stepping the mapping check runs on mapping-related system calls.
+No syscall tracing option is required. The check depends on readable
+`/proc/PID/maps`. An incomplete scan leaves existing records alone.
+
+If the mapping changes or the patch disappears, the record becomes disabled.
+`xxdebug_breakpoint_patch_lost(debugger, id)` distinguishes this case from
+a user-disabled point. Deleting the disabled record does not restore stale
+bytes. Verify the current symbol address before explicitly re-enabling it.
+This is a stop-time check, so a call that ran before the next stop cannot
+be recovered. An identical mapping with identical trap bytes is
+indistinguishable from the original. Anonymous mappings and backend-owned
+breakpoints are outside this check.
+
 ## Software breakpoint encodings
 
 `xxdebug_set_breakpoint_ex` adds a `xxdebug_sw_encoding` to the existing type,

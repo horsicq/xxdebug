@@ -36,6 +36,11 @@ typedef struct xxdebug_bp_entry {
     uint8_t backend_owned; /* handled by backend->set_breakpoint */
     uint8_t internal;      /* entry-point break, invisible to listings */
     int hw_slot;           /* DR0-DR3 slot, -1 when none */
+    int patch_lost;
+#ifdef XXDEBUG_HAVE_LINUX
+    uint64_t file_device, file_inode, file_offset;
+    int file_seen;
+#endif
 } xxdebug_bp_entry;
 
 typedef struct xxdebug_retired_patch {
@@ -315,6 +320,74 @@ static xxdebug_status sw_instruction_valid(xxdebug *debugger, uint64_t address, 
     return length >= 2 ? XXDEBUG_OK : XXDEBUG_E_INVALID_ARGUMENT;
 }
 
+#ifdef XXDEBUG_HAVE_LINUX
+static void remember_file(void *user, const xxdebug_file_range *range)
+{
+    xxdebug_bp_entry *bp = user;
+    uint64_t address = bp->pub.address;
+    if (address < range->start || address >= range->end || range->end - address < bp->width) return;
+    bp->file_inode = range->inode;
+    bp->file_device = range->device;
+    bp->file_offset = range->offset + (address - range->start);
+}
+
+static void match_file(void *user, const xxdebug_file_range *range)
+{
+    xxdebug *d = user;
+    for (size_t i = 0; i < d->breakpoints.count; ++i) {
+        xxdebug_bp_entry *bp = bp_at(d, i);
+        uint64_t address = bp->pub.address;
+        if (bp->file_inode == range->inode && bp->file_device == range->device &&
+            address >= range->start && address < range->end &&
+            bp->file_offset == range->offset + (address - range->start)) bp->file_seen = 1;
+    }
+}
+
+static int patch_missing(xxdebug *d, const xxdebug_bp_entry *bp)
+{
+    uint8_t bytes[2];
+    size_t done = 0;
+    return raw_read(d, bp->pub.address, bytes, bp->width, &done) == XXDEBUG_OK &&
+           done == bp->width && memcmp(bytes, bp->patch, done) != 0;
+}
+
+/* A dlclose can discard a private text page and a later dlopen can reuse
+ * its address, even for the same inode. Never write the original bytes into
+ * the replacement. Keep the public record disabled for inspection/removal. */
+static int tracked_patch(const xxdebug *d, const xxdebug_bp_entry *bp)
+{
+    if (!bp->file_inode) return 0;
+    if (bp->inserted == 1) return 1;
+    return !bp->inserted && bp->pub.enabled && d->stepover_active && d->stepover_software &&
+           d->stepover_address == bp->pub.address;
+}
+
+static void reconcile_file_patches(xxdebug *d, const xxdebug_event *event)
+{
+    if (d->backend != xxdebug_backend_linux() || event->kind == XXDEBUG_EVENT_PROCESS_EXITED ||
+        event->kind == XXDEBUG_EVENT_PROCESS_CREATED || (event->kind == XXDEBUG_EVENT_MODULE_LOADED && event->u.module.is_exec)) return;
+    int tracked = 0;
+    for (size_t i = 0; i < d->breakpoints.count; ++i) {
+        xxdebug_bp_entry *bp = bp_at(d, i);
+        bp->file_seen = 0;
+        if (tracked_patch(d, bp)) tracked = 1;
+    }
+    if (!tracked) return;
+    /* Avoid walking /proc for ordinary single-step and trace instructions. */
+    if (event->kind == XXDEBUG_EVENT_SINGLE_STEP && !xxdebug_linux_mapping_changed(d->state, event->tid)) return;
+    if (!xxdebug_linux_file_ranges(d->state, match_file, d)) return;
+    for (size_t i = 0; i < d->breakpoints.count; ++i) {
+        xxdebug_bp_entry *bp = bp_at(d, i);
+        if (!tracked_patch(d, bp) || (bp->file_seen && (!bp->inserted || !patch_missing(d, bp)))) continue;
+        bp->inserted = 0;
+        bp->pub.enabled = 0;
+        bp->patch_lost = 1;
+        for (unsigned j = 0; j < d->moribund_count; ++j)
+            if (d->moribund[j].address == bp->pub.address) d->moribund[j].width = 0;
+    }
+}
+#endif
+
 static xxdebug_status sw_insert(xxdebug *debugger, xxdebug_bp_entry *bp)
 {
     xxdebug_status status;
@@ -348,6 +421,19 @@ static xxdebug_status sw_insert(xxdebug *debugger, xxdebug_bp_entry *bp)
     }
     bp->inserted = 1;
     return XXDEBUG_OK;
+}
+
+static xxdebug_status sw_arm(xxdebug *d, xxdebug_bp_entry *bp)
+{
+    xxdebug_status status = sw_insert(d, bp);
+    if (status != XXDEBUG_OK) return status;
+    bp->patch_lost = 0;
+#ifdef XXDEBUG_HAVE_LINUX
+    bp->file_inode = 0;
+    if (!bp->internal && d->backend == xxdebug_backend_linux())
+        (void)xxdebug_linux_file_ranges(d->state, remember_file, bp);
+#endif
+    return status;
 }
 
 static xxdebug_status sw_restore_bytes(xxdebug *debugger, xxdebug_bp_entry *bp)
@@ -573,7 +659,7 @@ static xxdebug_status bp_arm(xxdebug *debugger, xxdebug_bp_entry *bp)
         return debugger->backend->set_breakpoint(debugger->state, &bp->pub);
     }
     if (bp->pub.type == XXDEBUG_BP_SOFTWARE) {
-        return target_created(debugger) ? sw_insert(debugger, bp) : XXDEBUG_OK;
+        return target_created(debugger) ? sw_arm(debugger, bp) : XXDEBUG_OK;
     }
     return bp_is_monitored(bp->pub.type) ? XXDEBUG_OK : hw_apply_all(debugger);
 }
@@ -870,6 +956,7 @@ static void reset_target(xxdebug *debugger)
     for (i = debugger->breakpoints.count; i > 0; --i) {
         xxdebug_bp_entry *bp = bp_at(debugger, i - 1u);
         bp->inserted = 0;
+        bp->patch_lost = 0;
         if (bp->internal) {
             if (bp->backend_owned) (void)debugger->backend->remove_breakpoint(debugger->state, &bp->pub);
             xxdebug_vec_remove(&debugger->breakpoints, i - 1u);
@@ -1214,7 +1301,7 @@ static void on_process_created(xxdebug *debugger, const xxdebug_event *event)
     for (i = 0; i < debugger->breakpoints.count; ++i) {
         xxdebug_bp_entry *bp = bp_at(debugger, i);
         if (!bp->backend_owned && bp->pub.enabled && bp->pub.type == XXDEBUG_BP_SOFTWARE) {
-            sw_insert(debugger, bp);
+            sw_arm(debugger, bp);
         }
     }
     hw_apply_all(debugger);
@@ -1489,6 +1576,9 @@ xxdebug_status xxdebug_wait_event(xxdebug *debugger, xxdebug_event *event, uint3
         int stepping = !running && debugger->user_step_pending && debugger->user_step_tid == event->tid;
         debugger->skip_condition = 0;
         debugger->condition_error[0] = 0;
+#ifdef XXDEBUG_HAVE_LINUX
+        reconcile_file_patches(debugger, event);
+#endif
         if (translate(debugger, event)) {
             xxdebug_x86_regs regs;
             if (monitoring && event->kind == XXDEBUG_EVENT_SINGLE_STEP && !debugger->skip_condition &&
@@ -2095,6 +2185,16 @@ xxdebug_status xxdebug_enable_breakpoint(xxdebug *debugger, uint32_t id, int ena
         if (bp->hw_slot >= 0 && !bp->backend_owned) hw_apply_all(debugger);
     }
     return status;
+}
+
+int xxdebug_breakpoint_patch_lost(const xxdebug *debugger, uint32_t id)
+{
+    if (!debugger) return 0;
+    for (size_t i = 0; i < debugger->breakpoints.count; ++i) {
+        const xxdebug_bp_entry *bp = XXDEBUG_VEC_AT(&debugger->breakpoints, xxdebug_bp_entry, i);
+        if (bp->pub.id == id && !bp->internal) return bp->patch_lost;
+    }
+    return 0;
 }
 
 xxdebug_status xxdebug_get_breakpoint(const xxdebug *debugger, uint32_t id, xxdebug_breakpoint *breakpoint)

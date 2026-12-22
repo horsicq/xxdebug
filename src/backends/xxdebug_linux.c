@@ -305,6 +305,35 @@ failed:
     return 0;
 }
 
+/* File identity survives path changes, mapping splits and protection changes.
+ * Reject incomplete scans so an I/O failure cannot retire a live breakpoint. */
+int xxdebug_linux_file_ranges(void *state, xxdebug_file_range_fn visit, void *user)
+{
+    lx_state *st = state;
+    char path[64], line[PATH_MAX + 256];
+    snprintf(path, sizeof(path), "/proc/%d/maps", (int)st->pid);
+    FILE *fp = fopen(path, "r");
+    if (!fp) return 0;
+    int seen = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        unsigned long long start, end, offset, inode;
+        unsigned major_id, minor_id;
+        if (sscanf(line, "%llx-%llx %*4s %llx %x:%x %llu", &start, &end, &offset, &major_id, &minor_id, &inode) != 6 ||
+            start >= end || !strchr(line, '\n')) {
+            fclose(fp);
+            return 0;
+        }
+        seen = 1;
+        if (inode) {
+            xxdebug_file_range range = {start, end, offset, ((uint64_t)major_id << 32) | minor_id, inode};
+            visit(user, &range);
+        }
+    }
+    int ok = seen && !ferror(fp);
+    fclose(fp);
+    return ok;
+}
+
 int xxdebug_linux_images(void *state, xxdebug_image_fn visit, void *user, int full, xxdebug_module_fn extended)
 {
     xxdebug_vec images;
@@ -346,8 +375,10 @@ static int lx_scan_images(lx_state *st, xxdebug_event *event)
     return kind != 0;
 }
 
-static int lx_mapping_changed(lx_state *st, pid_t tid)
+int xxdebug_linux_mapping_changed(void *state, uint64_t thread)
 {
+    lx_state *st = state;
+    pid_t tid = (pid_t)thread;
     struct user_regs_struct r;
     if (ptrace(PTRACE_GETREGS, tid, NULL, &r) != 0) return 0;
 #ifdef __x86_64__
@@ -1032,7 +1063,7 @@ static int lx_decode(lx_state *st, pid_t tid, int status, xxdebug_event *event)
     ptrace_event = status >> 16;
 
     if (sig == (SIGTRAP | 0x80)) {
-        if ((st->monitor & PTRACE_O_TRACESYSGOOD) && lx_mapping_changed(st, tid) && lx_scan_images(st, event)) {
+        if ((st->monitor & PTRACE_O_TRACESYSGOOD) && xxdebug_linux_mapping_changed(st, tid) && lx_scan_images(st, event)) {
             lx_fill_regs_ip(st, tid, &event->address);
             return 1;
         }

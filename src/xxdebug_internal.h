@@ -55,7 +55,14 @@ size_t xxdebug_io_read(struct xx_io_device *io, uint64_t address, void *buffer, 
 size_t xxdebug_io_write(struct xx_io_device *io, uint64_t address, const void *buffer, size_t size);
 
 /* Built-in optional readers keep the public backend ABI unchanged. */
+typedef struct xxdebug_file_range {
+    uint64_t start, end, offset, device, inode;
+} xxdebug_file_range;
+typedef void (*xxdebug_file_range_fn)(void *user, const xxdebug_file_range *range);
+int xxdebug_linux_file_ranges(void *state, xxdebug_file_range_fn visit, void *user);
+
 int xxdebug_linux_images(void *state, xxdebug_image_fn visit, void *user, int full, xxdebug_module_fn extended);
+int xxdebug_linux_mapping_changed(void *state, uint64_t tid);
 void xxdebug_linux_events(void *state, int forks, int modules, int exits);
 xxdebug_status xxdebug_restore_fork_patches(xxdebug *debugger, void *child);
 xxdebug_status xxdebug_linux_fxsave(void *state, uint64_t tid, uint8_t bytes[512]);

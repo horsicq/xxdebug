@@ -741,6 +741,9 @@ XXDEBUG_API const char *xxdebug_condition_error(const xxdebug *debugger);
 XXDEBUG_API xxdebug_status xxdebug_remove_breakpoint(xxdebug *debugger, uint32_t id);
 XXDEBUG_API xxdebug_status xxdebug_enable_breakpoint(xxdebug *debugger, uint32_t id, int enabled);
 XXDEBUG_API xxdebug_status xxdebug_get_breakpoint(const xxdebug *debugger, uint32_t id, xxdebug_breakpoint *breakpoint);
+/* Native Linux: a file-backed software trap vanished or its mapping changed.
+ * The record remains disabled until explicitly rearmed or removed. */
+XXDEBUG_API int xxdebug_breakpoint_patch_lost(const xxdebug *debugger, uint32_t id);
 /* Fills up to capacity entries and reports the total count. */
 XXDEBUG_API xxdebug_status xxdebug_list_breakpoints(const xxdebug *debugger, xxdebug_breakpoint *breakpoints, size_t capacity, size_t *count);
 
