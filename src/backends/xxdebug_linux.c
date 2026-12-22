@@ -878,6 +878,7 @@ static int lx_decode(lx_state *st, pid_t tid, int status, xxdebug_event *event)
     }
     if (!WIFSTOPPED(status) || t == NULL) return 0;
     t->stopped = 1;
+    int was_stepping = t->stepping;
     if (WSTOPSIG(status) != SIGSTOP || t->sigstops_expected == 0) t->stepping = 0;
     sig = WSTOPSIG(status);
     ptrace_event = status >> 16;
@@ -983,6 +984,20 @@ static int lx_decode(lx_state *st, pid_t tid, int status, xxdebug_event *event)
         if (have_info && (info.si_code == SI_KERNEL || info.si_code == TRAP_BRKPT)) {
             uint64_t ip;
             lx_fill_regs_ip(st, tid, &ip);
+            /* Linux can report a completed syscall step as TRAP_BRKPT.
+             * Check the instruction ending at IP before classifying it as
+             * ICEBP. Neither F1 nor an INT3 encoding ends in 05 or 80. */
+            if (was_stepping && info.si_code == TRAP_BRKPT && ip >= sizeof(long)) {
+                unsigned long word = (unsigned long)ptrace(PTRACE_PEEKDATA, tid,
+                                                           (void *)(uintptr_t)(ip - sizeof(long)), NULL);
+                unsigned opcode = (unsigned)(word >> ((sizeof(word) - 2) * 8));
+                if (opcode == 0x050f || opcode == 0x80cd) {
+                    event->kind = XXDEBUG_EVENT_SINGLE_STEP;
+                    event->address = ip;
+                    event->u.step.dr6 = lx_peek_dr(tid, 6) | UINT64_C(0x4000);
+                    return 1;
+                }
+            }
             event->kind = XXDEBUG_EVENT_BREAKPOINT;
             /* x86 Linux reports CC/CD03 as SI_KERNEL, but ICEBP as
              * TRAP_BRKPT. Keep the origins distinct so an unowned F1 trap

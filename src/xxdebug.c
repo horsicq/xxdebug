@@ -971,10 +971,16 @@ static xxdebug_status do_resume(xxdebug *debugger, xxdebug_resume_mode mode, uin
 
     /* A thread parked on one of our execute breakpoints must first step
      * past it with the breakpoint lifted, or it would trap again. */
-    if ((debugger->backend->caps & XXDEBUG_CAP_OWN_BREAKPOINTS) == 0 && tid == debugger->parked_tid && debugger->backend->get_regs != NULL &&
-        debugger->backend->get_regs(debugger->state, tid, &regs) == XXDEBUG_OK && regs.pc == debugger->parked_ip) {
+    /* A step on a different thread leaves the original thread parked.
+     * On a group continue, step it off the trap before resuming the group.
+     * Never redirect a signal intended for the current event thread. */
+    uint64_t parked = debugger->parked_tid;
+    if (parked && (tid == parked || (mode == XXDEBUG_RESUME_CONTINUE && !pass)) &&
+        (debugger->backend->caps & XXDEBUG_CAP_OWN_BREAKPOINTS) == 0 && debugger->backend->get_regs != NULL &&
+        debugger->backend->get_regs(debugger->state, parked, &regs) == XXDEBUG_OK && regs.pc == debugger->parked_ip) {
         bp = bp_find_exec(debugger, regs.pc, 1);
         if (bp == NULL) bp = bp_find_exec(debugger, regs.pc, 0);
+        if (bp != NULL) tid = parked;
     }
     if (bp != NULL) {
         if (bp->pub.type == XXDEBUG_BP_SOFTWARE) {
@@ -1002,7 +1008,7 @@ static xxdebug_status do_resume(xxdebug *debugger, xxdebug_resume_mode mode, uin
     }
     status = debugger->backend->resume(debugger->state, mode, tid, pass);
     if (status == XXDEBUG_OK) {
-        debugger->parked_tid = 0;
+        if (mode != XXDEBUG_RESUME_STEP || tid == debugger->parked_tid) debugger->parked_tid = 0;
         debugger->target = XXDEBUG_TARGET_RUNNING;
         debugger->last_was_exception = 0;
     }
