@@ -624,6 +624,21 @@ typedef struct xxdebug_page_info {
     const char *reason;
 } xxdebug_page_info;
 XXDEBUG_API int xxdebug_get_page_info(const xxdebug *debugger, xxdebug_page_info *info);
+/* Optional first blocker in breakpoint order. Zero page_size means that
+ * the fallback is unrelated to a specific page. Address zero is valid. */
+typedef struct xxdebug_page_issue {
+    uint64_t page_address, page_size;
+    uint32_t breakpoint_id;
+} xxdebug_page_issue;
+XXDEBUG_API int xxdebug_get_page_info_ex(const xxdebug *debugger, xxdebug_page_info *info, xxdebug_page_issue *issue);
+/* Per-session totals, independent of individual breakpoint hit counts.
+ * Read on the owner thread. Queries never scan or modify the target. */
+typedef struct xxdebug_page_stats {
+    uint64_t arms;            /* Successful protection batches, not pages. */
+    uint64_t retries;         /* Instruction retries after a guard fault. */
+    uint64_t mapping_checks;  /* Mapping operations stepped without guards. */
+} xxdebug_page_stats;
+XXDEBUG_API xxdebug_page_stats xxdebug_get_page_stats(const xxdebug *debugger);
 /* Whether the next native Run can use a target-registered data range. */
 XXDEBUG_API int xxdebug_uses_page_breakpoints(const xxdebug *debugger);
 /* True while Continue is advancing per-thread Memory/Trace steps. */
@@ -793,6 +808,9 @@ XXDEBUG_API const char *xxdebug_event_name(xxdebug_event_kind kind);
 XXDEBUG_API const char *xxdebug_exception_name(xxdebug_exception code);
 /* Last OS error (errno / GetLastError) recorded for XXDEBUG_E_OS. */
 XXDEBUG_API uint32_t xxdebug_os_error(const xxdebug *debugger);
+/* Linux errno description for immediate display. NULL if unavailable.
+ * Copy before calling other library routines or crossing threads. */
+XXDEBUG_API const char *xxdebug_os_error_text(const xxdebug *debugger);
 
 /* For backend implementations: record an OS error on the owner. */
 XXDEBUG_API void xxdebug_backend_set_os_error(xxdebug *owner, uint32_t code);

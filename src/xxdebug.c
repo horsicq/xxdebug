@@ -190,6 +190,17 @@ uint32_t xxdebug_os_error(const xxdebug *debugger)
     return debugger == NULL ? 0u : debugger->os_error;
 }
 
+const char *xxdebug_os_error_text(const xxdebug *debugger)
+{
+#ifdef XXDEBUG_HAVE_LINUX
+    if (debugger && debugger->backend == xxdebug_backend_linux() && debugger->os_error)
+        return strerror((int)debugger->os_error);
+#else
+    (void)debugger;
+#endif
+    return NULL;
+}
+
 static xxdebug_bp_entry *bp_at(xxdebug *debugger, size_t index)
 {
     return XXDEBUG_VEC_AT(&debugger->breakpoints, xxdebug_bp_entry, index);
@@ -1062,6 +1073,15 @@ static int monitor_reg(const xxdebug_x86_regs *regs, unsigned id, uint64_t next,
     return 1;
 }
 
+static int monitor_matches_data(const xxdebug_breakpoint *bp, const xxdebug_step_sample *sample)
+{
+    if (!bp->enabled || bp->type < XXDEBUG_BP_MEMORY_READ || bp->type > XXDEBUG_BP_MEMORY_ACCESS) return 0;
+    if (bp->type == XXDEBUG_BP_MEMORY_READ && !sample->read) return 0;
+    if (bp->type == XXDEBUG_BP_MEMORY_WRITE && !sample->write) return 0;
+    return sample->address <= bp->address ? bp->address - sample->address < sample->size
+                                          : sample->address - bp->address < bp->size;
+}
+
 void xxdebug_monitor_capture(xxdebug *d, uint64_t tid, xxdebug_step_sample *sample)
 {
     memset(sample, 0, sizeof(*sample));
@@ -1090,16 +1110,16 @@ void xxdebug_monitor_capture(xxdebug *d, uint64_t tid, xxdebug_step_sample *samp
         if (bits < 64) address &= (UINT64_C(1) << bits) - 1;
         if (op->segment_reg == CDISASM_X86_REG_FS) address += regs.seg_base[XXDEBUG_X86_FS];
         if (op->segment_reg == CDISASM_X86_REG_GS) address += regs.seg_base[XXDEBUG_X86_GS];
+        xxdebug_step_sample operand = {0};
+        operand.address = address;
+        operand.size = op->size;
+        operand.read = !!(op->access & CDISASM_OPERAND_ACCESS_READ);
+        operand.write = !!(op->access & CDISASM_OPERAND_ACCESS_WRITE);
         for (size_t j = 0; j < d->breakpoints.count; ++j) {
             const xxdebug_breakpoint *bp = &bp_at(d, j)->pub;
-            if (!bp->enabled || bp->type < XXDEBUG_BP_MEMORY_READ || bp->type > XXDEBUG_BP_MEMORY_ACCESS) continue;
-            if (bp->type == XXDEBUG_BP_MEMORY_READ && !(op->access & CDISASM_OPERAND_ACCESS_READ)) continue;
-            if (bp->type == XXDEBUG_BP_MEMORY_WRITE && !(op->access & CDISASM_OPERAND_ACCESS_WRITE)) continue;
-            if (address <= bp->address ? bp->address - address >= op->size : address - bp->address >= bp->size) continue;
+            if (!monitor_matches_data(bp, &operand)) continue;
+            *sample = operand;
             sample->data_id = bp->id;
-            sample->address = address;
-            sample->size = op->size;
-            sample->write = !!(op->access & CDISASM_OPERAND_ACCESS_WRITE);
             return;
         }
     }
@@ -1107,7 +1127,7 @@ void xxdebug_monitor_capture(xxdebug *d, uint64_t tid, xxdebug_step_sample *samp
 
 /* Use page protection only when the entire enabled set can be covered.
  * A mixed Trace session still needs every instruction. */
-int xxdebug_monitor_pages(xxdebug *d, uint64_t base, uint64_t size, xxpage_plan *plan, xxdebug_page_info *info)
+int xxdebug_monitor_pages(xxdebug *d, uint64_t base, uint64_t size, xxpage_plan *plan, xxdebug_page_info *info, xxdebug_page_issue *issue)
 {
     int command = 0;
     if (plan) memset(plan, 0, sizeof(*plan));
@@ -1115,6 +1135,7 @@ int xxdebug_monitor_pages(xxdebug *d, uint64_t base, uint64_t size, xxpage_plan 
         const xxdebug_breakpoint *bp = &bp_at(d, i)->pub;
         if (!bp->enabled || !bp_is_monitored(bp->type)) continue;
         if (bp_is_execute(bp->type)) {
+            if (issue) issue->breakpoint_id = bp->id;
             info->reason = "Trace or execute point enabled";
             return 0;
         }
@@ -1123,6 +1144,7 @@ int xxdebug_monitor_pages(xxdebug *d, uint64_t base, uint64_t size, xxpage_plan 
         if (mode > command) command = mode;
         if (!plan) {
             if (bp->size > size || bp->address - base > size - bp->size) {
+                if (issue) issue->breakpoint_id = bp->id;
                 info->reason = "Outside registered range";
                 return 0;
             }
@@ -1136,6 +1158,11 @@ int xxdebug_monitor_pages(xxdebug *d, uint64_t base, uint64_t size, xxpage_plan 
             unsigned j = 0;
             while (j < plan->count && plan->address[j] != index * size) ++j;
             if (j == XXPAGE_LIMIT) {
+                if (issue) {
+                    issue->page_address = index * size;
+                    issue->page_size = size;
+                    issue->breakpoint_id = bp->id;
+                }
                 info->reason = "Page limit exceeded";
                 return 0;
             }
@@ -1151,15 +1178,49 @@ int xxdebug_monitor_pages(xxdebug *d, uint64_t base, uint64_t size, xxpage_plan 
 
 int xxdebug_get_page_info(const xxdebug *d, xxdebug_page_info *info)
 {
+    return xxdebug_get_page_info_ex(d, info, NULL);
+}
+
+int xxdebug_get_page_info_ex(const xxdebug *d, xxdebug_page_info *info, xxdebug_page_issue *issue)
+{
+    if (issue) memset(issue, 0, sizeof(*issue));
     if (!info) return 0;
     info->page_count = 0;
     info->reason = "Unsupported backend";
 #ifdef XXDEBUG_HAVE_LINUX
-    if (d && d->backend == xxdebug_backend_linux()) return xxdebug_linux_page_mode(d->state, info) != 0;
+    if (d && d->backend == xxdebug_backend_linux()) {
+        int enabled = xxdebug_linux_page_mode(d->state, info, issue) != 0;
+        if (!enabled && issue && issue->page_size && !issue->breakpoint_id) {
+            /* The plan already identified the rejected page. Include
+             * watches whose final bytes straddle its lower boundary. */
+            for (size_t i = 0; i < d->breakpoints.count; ++i) {
+                const xxdebug_bp_entry *entry = XXDEBUG_VEC_AT(&d->breakpoints, xxdebug_bp_entry, i);
+                const xxdebug_breakpoint *bp = &entry->pub;
+                if (!bp->enabled || bp->type < XXDEBUG_BP_MEMORY_READ || bp->type > XXDEBUG_BP_MEMORY_ACCESS) continue;
+                if (bp->address >= issue->page_address ? bp->address - issue->page_address < issue->page_size
+                                                       : issue->page_address - bp->address < bp->size) {
+                    issue->breakpoint_id = bp->id;
+                    break;
+                }
+            }
+        }
+        return enabled;
+    }
 #else
     (void)d;
 #endif
     return 0;
+}
+
+xxdebug_page_stats xxdebug_get_page_stats(const xxdebug *d)
+{
+#ifdef XXDEBUG_HAVE_LINUX
+    if (d && d->backend == xxdebug_backend_linux()) return xxdebug_linux_page_stats(d->state);
+#else
+    (void)d;
+#endif
+    xxdebug_page_stats empty = {0};
+    return empty;
 }
 
 int xxdebug_uses_page_breakpoints(const xxdebug *d)
@@ -1416,24 +1477,52 @@ int xxdebug_monitor_candidate(xxdebug *d, const xxdebug_event *event, const xxde
     return 1;
 }
 
+/* One instruction can satisfy several independent policies. Report a
+ * single stop, with data before execution at the next PC. A false condition
+ * or a log-only point must never hide a stop from another matching point. */
 static int monitor_hit(xxdebug *d, xxdebug_event *event)
 {
-    xxdebug_bp_entry *hit = NULL;
-    if (d->monitor.sample.data_id) hit = bp_find_id(d, d->monitor.sample.data_id, NULL);
-    if (hit) {
-        event->kind = XXDEBUG_EVENT_WATCHPOINT;
-        memset(&event->u, 0, sizeof(event->u));
-        event->u.breakpoint.data_address = d->monitor.sample.address;
-        event->u.breakpoint.data_size = d->monitor.sample.size;
-        event->u.breakpoint.is_write = d->monitor.sample.write;
-    } else {
-        hit = monitor_at_pc(d, event->address);
-        if (!hit) return 0;
-        event->kind = XXDEBUG_EVENT_BREAKPOINT;
-        memset(&event->u, 0, sizeof(event->u));
+    const xxdebug_step_sample *sample = &d->monitor.sample;
+    int matched = 0, stop = 0;
+    xxdebug_event selected = *event;
+    for (int data = sample->data_id != 0; data >= 0; --data) {
+        for (size_t i = 0; i < d->breakpoints.count; ) {
+            xxdebug_bp_entry *hit = bp_at(d, i);
+            const xxdebug_breakpoint *bp = &hit->pub;
+            int match = data ? monitor_matches_data(bp, sample) :
+                        bp->enabled && (bp->type == XXDEBUG_BP_TRACE || bp->type == XXDEBUG_BP_MEMORY_EXECUTE) &&
+                        bp->address == event->address;
+            if (!match) {
+                ++i;
+                continue;
+            }
+            xxdebug_event current = *event;
+            current.kind = data ? XXDEBUG_EVENT_WATCHPOINT : XXDEBUG_EVENT_BREAKPOINT;
+            memset(&current.u, 0, sizeof(current.u));
+            if (data) {
+                current.u.breakpoint.data_address = sample->address;
+                current.u.breakpoint.data_size = sample->size;
+                current.u.breakpoint.is_write = sample->write;
+            }
+            size_t count = d->breakpoints.count;
+            d->skip_condition = 0;
+            report_hit(d, hit, &current);
+            /* One-shot and exhausted count policies compact the vector. */
+            if (count == d->breakpoints.count) ++i;
+            if (d->condition_error[0]) {
+                *event = current;
+                return 1;
+            }
+            if (!matched || (!stop && !d->skip_condition)) selected = current;
+            matched = 1;
+            if (!d->skip_condition) stop = 1;
+        }
     }
-    report_hit(d, hit, event);
-    return 1;
+    if (matched) {
+        *event = selected;
+        d->skip_condition = !stop;
+    }
+    return matched;
 }
 
 /* Returns 1 when the event is reported to the user, 0 when it was consumed

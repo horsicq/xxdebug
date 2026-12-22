@@ -16,12 +16,13 @@ int xxdebug_condition_matches(xxdebug *debugger, uint64_t tid, const char *text,
 typedef struct xxdebug_step_sample {
     uint64_t address;
     uint32_t data_id, size;
-    int write;
+    int read, write;
 } xxdebug_step_sample;
 
 struct xxpage_plan;
-int xxdebug_monitor_pages(xxdebug *d, uint64_t base, uint64_t size, struct xxpage_plan *plan, xxdebug_page_info *info);
-int xxdebug_linux_page_mode(void *state, xxdebug_page_info *info);
+int xxdebug_monitor_pages(xxdebug *d, uint64_t base, uint64_t size, struct xxpage_plan *plan, xxdebug_page_info *info, xxdebug_page_issue *issue);
+int xxdebug_linux_page_mode(void *state, xxdebug_page_info *info, xxdebug_page_issue *issue);
+xxdebug_page_stats xxdebug_linux_page_stats(const void *state);
 void xxdebug_monitor_capture(xxdebug *d, uint64_t tid, xxdebug_step_sample *sample);
 void xxdebug_monitor_retry(xxdebug *d, uint64_t tid, const xxdebug_step_sample *sample);
 int xxdebug_monitor_candidate(xxdebug *d, const xxdebug_event *event, const xxdebug_step_sample *sample);

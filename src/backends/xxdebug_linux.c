@@ -26,11 +26,13 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
+#include <sched.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ptrace.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/user.h>
@@ -89,6 +91,7 @@ typedef struct lx_state {
     uint64_t mailbox, page_base, page_length;
     uint64_t auto_base, auto_length, service_stack, service_size;
     xxpage_plan pages, armed;
+    xxdebug_page_stats page_stats;
     int auto_requested, auto_enabled;
     unsigned guard;
     long monitor, requested;
@@ -410,7 +413,7 @@ void xxdebug_linux_events(void *state, int forks, int modules, int exits)
 
 static int lx_cont(const lx_state *st)
 {
-    return st->monitor & PTRACE_O_TRACESYSGOOD ? PTRACE_SYSCALL : PTRACE_CONT;
+    return (st->monitor & PTRACE_O_TRACESYSGOOD) || (st->guard && st->auto_base) ? PTRACE_SYSCALL : PTRACE_CONT;
 }
 
 static int lx_detach_fork(lx_state *st, pid_t parent, unsigned long *child)
@@ -432,7 +435,9 @@ static int lx_detach_fork(lx_state *st, pid_t parent, unsigned long *child)
 
 static int lx_setoptions(pid_t tid, int exitkill, long monitor)
 {
-    long options = PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC | monitor;
+    /* Tag syscall stops independently of module notifications. Only
+     * request those stops while tracking modules or automatic guards. */
+    long options = PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC | PTRACE_O_TRACESYSGOOD | monitor;
     if (exitkill) options |= PTRACE_O_EXITKILL;
     return (int)ptrace(PTRACE_SETOPTIONS, tid, NULL, (void *)options);
 }
@@ -460,6 +465,7 @@ static void lx_reset(lx_state *st)
     st->pid = 0;
     st->exited = 0;
     st->attached = 0;
+    memset(&st->page_stats, 0, sizeof(st->page_stats));
     st->auto_requested = st->auto_enabled = 0;
     st->auto_base = st->auto_length = 0;
     st->initial_pending = 0;
@@ -747,26 +753,34 @@ static int lx_guard_contains(const lx_state *st, uint64_t address)
 static int lx_drain_page_stop(lx_state *st, lx_thread *t)
 {
 #ifdef PTRACE_PEEKSIGINFO
-    if (!st->service || !t->sigstops_expected || t->has_pending || t->zombie || !t->stopped) return 1;
+    if (!st->service || !t->sigstops_expected || t->zombie || !t->stopped) return 1;
+    int syscall_stop = t->has_pending && WIFSTOPPED(t->pending_status) &&
+                       WSTOPSIG(t->pending_status) == (SIGTRAP | 0x80);
     siginfo_t info;
-    if (ptrace(PTRACE_GETSIGINFO, t->tid, NULL, &info) < 0 || info.si_signo != SIGSEGV ||
-        info.si_code != SEGV_ACCERR || !lx_guard_contains(st, (uintptr_t)info.si_addr)) return 1;
-    struct { uint64_t off; uint32_t flags; int32_t nr; } peek = {0, 0, 1};
-    if (ptrace(PTRACE_PEEKSIGINFO, t->tid, &peek, &info) != 1 || info.si_signo != SIGSTOP ||
-        info.si_code != SI_TKILL || info.si_pid != getpid()) return 1;
+    if (!syscall_stop && (t->has_pending || ptrace(PTRACE_GETSIGINFO, t->tid, NULL, &info) < 0 ||
+        info.si_signo != SIGSEGV || info.si_code != SEGV_ACCERR ||
+        !lx_guard_contains(st, (uintptr_t)info.si_addr))) return 1;
 
-    /* Delivery of the pending stop precedes instruction retry. Bound the
-     * retry to one instruction if a concurrent SIGCONT cancels the stop. */
-    if (ptrace(PTRACE_SINGLESTEP, t->tid, NULL, NULL) < 0) return 0;
-    int status;
-    pid_t got;
-    do got = waitpid(t->tid, &status, __WALL); while (got < 0 && errno == EINTR);
-    if (got < 0) return 0;
-    if (WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP && !(status >> 16)) {
-        --t->sigstops_expected;
-    } else {
+    /* With automatic guards, a sibling may stop at syscall entry before
+     * it receives our SIGSTOP. The kernel can report the return from
+     * that syscall first. Recheck ownership before a second resume. */
+    for (int attempt = 0; attempt < (syscall_stop ? 2 : 1); ++attempt) {
+        struct { uint64_t off; uint32_t flags; int32_t nr; } peek = {0, 0, 1};
+        if (ptrace(PTRACE_PEEKSIGINFO, t->tid, &peek, &info) != 1 || info.si_signo != SIGSTOP ||
+            info.si_code != SI_TKILL || info.si_pid != getpid()) return 1;
+        if (ptrace(PTRACE_SINGLESTEP, t->tid, NULL, NULL) < 0) return 0;
+        int status;
+        pid_t got;
+        do got = waitpid(t->tid, &status, __WALL); while (got < 0 && errno == EINTR);
+        if (got < 0) return 0;
+        if (WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP && !(status >> 16)) {
+            --t->sigstops_expected;
+            t->has_pending = 0;
+            break;
+        }
         t->has_pending = 1;
         t->pending_status = status;
+        if (!WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP || (status >> 16)) break;
     }
 #else
     (void)st;
@@ -1044,6 +1058,7 @@ static int lx_page_command(lx_state *st, unsigned command)
     if (xxdebug_io_read((struct xx_io_device *)st->mem_io, st->mailbox + offsetof(xxpage_message, error), &err, sizeof(err)) != sizeof(err)) return 0;
     if (err) { errno = (int)err; return 0; }
     st->guard = command == XXPAGE_RESTORE ? 0 : command & 0xff;
+    if (st->guard) ++st->page_stats.arms;
     return 1;
 }
 
@@ -1139,7 +1154,13 @@ static int lx_restore_guard(lx_state *st)
     return 0;
 }
 
-int xxdebug_linux_page_mode(void *state, xxdebug_page_info *info)
+xxdebug_page_stats xxdebug_linux_page_stats(const void *state)
+{
+    const lx_state *st = state;
+    return st->page_stats;
+}
+
+int xxdebug_linux_page_mode(void *state, xxdebug_page_info *info, xxdebug_page_issue *issue)
 {
     lx_state *st = state;
     info->page_count = 0;
@@ -1161,14 +1182,14 @@ int xxdebug_linux_page_mode(void *state, xxdebug_page_info *info)
     }
     info->reason = "No active data points";
     if (!st->auto_base) {
-        int command = xxdebug_monitor_pages(st->owner, st->page_base, st->page_length, NULL, info);
+        int command = xxdebug_monitor_pages(st->owner, st->page_base, st->page_length, NULL, info, issue);
         if (command) {
             info->page_count = st->page_length / page;
             info->reason = NULL;
         }
         return command;
     }
-    int command = xxdebug_monitor_pages(st->owner, 0, page, &st->pages, info);
+    int command = xxdebug_monitor_pages(st->owner, 0, page, &st->pages, info, issue);
     if (!command) return 0;
 
     /* Validate the whole plan against one snapshot while peers are stopped.
@@ -1178,32 +1199,95 @@ int xxdebug_linux_page_mode(void *state, xxdebug_page_info *info)
     FILE *f = fopen(path, "r");
     info->reason = "Memory map unavailable";
     if (!f) return 0;
-    unsigned matched = 0;
+    const char *problems[XXPAGE_LIMIT];
+    for (unsigned i = 0; i < st->pages.count; ++i) problems[i] = "Page is unmapped";
     while (fgets(line, sizeof(line), f)) {
         unsigned long long lo, hi;
         char perms[5], name[64] = "";
         int n = sscanf(line, "%llx-%llx %4s %*s %*s %*s %63s", &lo, &hi, perms, name);
-        if (n < 3 || strcmp(perms, "rw-p")) continue;
+        if (n < 3) continue;
         int local = !name[0] || !strcmp(name, "[heap]") || !strcmp(name, "[stack]") ||
                     !strncmp(name, "[anon:", 6) || !strncmp(name, "[stack:", 7);
         for (unsigned i = 0; i < st->pages.count; ++i) {
             uint64_t a = st->pages.address[i];
             if (!a || a < lo || a >= hi || hi - a < (uint64_t)page) continue;
-            if (!local && a - st->auto_base >= st->auto_length) continue;
-            if ((a < st->service_stack + st->service_size && a + page > st->service_stack) ||
-                (a < st->mailbox + sizeof(xxpage_auto) && a + page > st->mailbox)) continue;
-            ++matched;
+            if (perms[3] != 'p') problems[i] = "Shared mapping";
+            else if (perms[2] == 'x') problems[i] = "Executable mapping";
+            else if (perms[0] != 'r' || perms[1] != 'w') problems[i] = "Page is not read-write";
+            else if (!local && a - st->auto_base >= st->auto_length) problems[i] = "Unsupported memory mapping";
+            else if ((a < st->service_stack + st->service_size && a + page > st->service_stack) ||
+                     (a < st->mailbox + sizeof(xxpage_auto) && a + page > st->mailbox)) problems[i] = "Monitor memory";
+            else problems[i] = NULL;
         }
     }
+    int failed = ferror(f);
     fclose(f);
-    if (matched != st->pages.count) {
-        info->reason = "Unsupported memory mapping";
+    if (failed) return 0;
+    /* Report the first failing page in watch order, independent of how
+     * the kernel sorts mappings or whether a mapping was removed. */
+    for (unsigned i = 0; i < st->pages.count; ++i) {
+        if (!problems[i]) continue;
+        info->reason = problems[i];
+        if (issue) {
+            issue->page_address = st->pages.address[i];
+            issue->page_size = (uint64_t)page;
+        }
         return 0;
     }
-    info->page_count = matched;
+    info->page_count = st->pages.count;
     info->reason = NULL;
     return command;
 }
+
+/* The kernel rounds the end of these operations up to a page. An
+ * unaligned start is invalid except for brk, handled separately. */
+static int lx_guard_overlap(const lx_state *st, uint64_t base, uint64_t length)
+{
+    for (unsigned i = 0; i < st->armed.count; ++i)
+        if (st->armed.address[i] - base < length) return 1;
+    return 0;
+}
+
+/* Linux reports -ENOSYS in the return register at syscall entry on x86.
+ * Restore guards BEFORE a mapping change: a maps snapshot afterwards
+ * cannot distinguish our read-only guard from a program's own PROT_READ.
+ * Keep the mapping operation isolated until its return, then re-plan. */
+static int lx_guard_mapping_entry(lx_state *st, pid_t tid)
+{
+    struct user_regs_struct r;
+    if (ptrace(PTRACE_GETREGS, tid, NULL, &r) < 0) return -1;
+#ifdef __x86_64__
+    if (st->mode == XXDEBUG_MODE_X86_64) {
+        if ((long long)r.rax != -ENOSYS) return 0;
+        switch (r.orig_rax) {
+            case SYS_mprotect:
+            case SYS_munmap:
+#ifdef SYS_pkey_mprotect
+            case SYS_pkey_mprotect:
+#endif
+                return lx_guard_overlap(st, r.rdi, r.rsi);
+            case SYS_mremap:
+                return lx_guard_overlap(st, r.rdi, r.rsi) ||
+                       ((r.r10 & MREMAP_FIXED) && lx_guard_overlap(st, r.r8, r.rdx));
+            case SYS_brk:
+                return r.rdi != 0;
+            case SYS_mmap:
+                return (r.r10 & MAP_FIXED) && lx_guard_overlap(st, r.rdi, r.rsi);
+            default:
+                return 0;
+        }
+    }
+    unsigned nr = (unsigned)r.orig_rax, result = (unsigned)r.rax;
+#else
+    (void)st;
+    unsigned nr = r.orig_eax, result = r.eax;
+#endif
+    /* i386 brk, mmap, munmap, mprotect, mremap, mmap2, pkey_mprotect. */
+    return result == (unsigned)-ENOSYS && (nr == 45 || nr == 90 || nr == 91 ||
+           nr == 125 || nr == 163 || nr == 192 || nr == 380);
+}
+
+static xxdebug_status lx_run_thread(lx_state *st, lx_thread *t, int sig);
 
 /*
  * Turn one wait status into an event. Returns 1 when an event was produced,
@@ -1252,13 +1336,34 @@ static int lx_decode(lx_state *st, pid_t tid, int status, xxdebug_event *event)
     ptrace_event = status >> 16;
 
     if (sig == (SIGTRAP | 0x80)) {
+        if (st->guard && st->auto_base) {
+            int mapping = lx_guard_mapping_entry(st, tid);
+            if (mapping < 0) {
+                if (errno != ESRCH) return -1;
+                t->zombie = 1;
+                return 0;
+            }
+            if (mapping) {
+                lx_stop_others(st, tid);
+                if (!lx_restore_guard(st)) return -1;
+                memset(&t->sample, 0, sizeof(t->sample));
+                if (ptrace(PTRACE_SINGLESTEP, tid, NULL, NULL) < 0) return -1;
+                t->stopped = 0;
+                t->stepping = 1;
+                t->monitored = 0;
+                ++st->page_stats.mapping_checks;
+                st->step_tid = st->page_retry = tid;
+                return 0;
+            }
+        }
         if ((st->monitor & PTRACE_O_TRACESYSGOOD) && xxdebug_linux_mapping_changed(st, tid) && lx_scan_images(st, event)) {
             lx_fill_regs_ip(st, tid, &event->address);
             return 1;
         }
-        if (ptrace(lx_cont(st), tid, NULL, NULL) < 0 && errno != ESRCH) return -1;
-        t->stopped = 0;
-        return 0;
+        /* A peer can have queued this syscall stop under page protection,
+         * then switched to group stepping after a mapping change. Honor
+         * the current policy rather than resuming it without monitoring. */
+        return lx_run_thread(st, t, 0) == XXDEBUG_OK ? 0 : -1;
     }
     /* Stop before a joining thread can return and exit the whole process. */
     if (ptrace_event == PTRACE_EVENT_EXIT && tid == st->service) {
@@ -1552,12 +1657,17 @@ static xxdebug_status lx_wait_event(void *state, xxdebug_event *event, uint32_t 
                     }
                 } else {
                     if (timeout_ms != XXDEBUG_INFINITE && lx_now_ms() - start >= (long)timeout_ms) return XXDEBUG_E_TIMEOUT;
-                    lx_sleep_ms(idle < 20 ? 0 : 1);
+                    /* An active guard generates short bursts of syscall
+                     * stops. Yield briefly before sleeping, with bounded
+                     * backoff when the tracee is genuinely idle. */
+                    if (st->guard && idle < 6) sched_yield();
+                    else lx_sleep_ms(idle < 20 ? 0 : 1);
                     ++idle;
                     continue;
                 }
             }
         }
+        idle = 0; /* Back off on consecutive empty polls only. */
         memset(event, 0, sizeof(*event));
         int decoded = lx_decode(st, tid, status, event);
         if (decoded < 0) return os_fail(st);
@@ -1575,6 +1685,7 @@ static xxdebug_status lx_wait_event(void *state, xxdebug_event *event, uint32_t 
             t->stepping = 1;
             t->monitored = 0;
             st->step_tid = tid;
+            ++st->page_stats.retries;
             st->page_retry = tid;
             decoded = 0;
         } else if (decoded && st->page_retry == tid) {
@@ -1593,7 +1704,7 @@ static xxdebug_status lx_wait_event(void *state, xxdebug_event *event, uint32_t 
                 /* Drain queued steps with their original sample, even after
                  * another thread hit a breakpoint or the user disabled it. */
                 int exclusive = st->step_tid == tid;
-                if ((!st->group_step && !exclusive) || !xxdebug_monitor_candidate(st->owner, event, &t->sample)) {
+                if ((!st->group_step && !st->guard && !exclusive) || !xxdebug_monitor_candidate(st->owner, event, &t->sample)) {
                     /* A selected peer may already have completed a queued
                      * monitor step. Honor the new Step without running peers. */
                     xxdebug_status result = XXDEBUG_OK;
@@ -1661,7 +1772,7 @@ static xxdebug_status lx_resume(void *state, xxdebug_resume_mode mode, uint64_t 
     st->group_step = mode == XXDEBUG_RESUME_MONITOR;
     if (st->group_step) {
         xxdebug_page_info info;
-        int command = xxdebug_linux_page_mode(st, &info);
+        int command = xxdebug_linux_page_mode(st, &info, NULL);
         if (command) {
             if (st->auto_base) st->page_length = (uint64_t)sysconf(_SC_PAGESIZE);
             if (!lx_page_command(st, command)) return os_fail(st);
