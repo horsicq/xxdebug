@@ -1484,6 +1484,7 @@ static int monitor_hit(xxdebug *d, xxdebug_event *event)
 {
     const xxdebug_step_sample *sample = &d->monitor.sample;
     int matched = 0, stop = 0;
+    char first_error[sizeof(d->condition_error)] = "";
     xxdebug_event selected = *event;
     for (int data = sample->data_id != 0; data >= 0; --data) {
         for (size_t i = 0; i < d->breakpoints.count; ) {
@@ -1503,22 +1504,30 @@ static int monitor_hit(xxdebug *d, xxdebug_event *event)
                 current.u.breakpoint.data_address = sample->address;
                 current.u.breakpoint.data_size = sample->size;
                 current.u.breakpoint.is_write = sample->write;
+                current.u.breakpoint.is_read = sample->read;
             }
             size_t count = d->breakpoints.count;
             d->skip_condition = 0;
             report_hit(d, hit, &current);
             /* One-shot and exhausted count policies compact the vector. */
             if (count == d->breakpoints.count) ++i;
+            /* A failing expression forces a stop, but other overlapping
+             * points must still account for this instruction. Isolate the
+             * error buffer for each evaluation and report the first error. */
             if (d->condition_error[0]) {
-                *event = current;
-                return 1;
-            }
-            if (!matched || (!stop && !d->skip_condition)) selected = current;
+                if (!first_error[0]) {
+                    memcpy(first_error, d->condition_error, sizeof(first_error));
+                    selected = current;
+                }
+                d->condition_error[0] = 0;
+                stop = 1;
+            } else if (!matched || (!stop && !d->skip_condition)) selected = current;
             matched = 1;
             if (!d->skip_condition) stop = 1;
         }
     }
     if (matched) {
+        if (first_error[0]) memcpy(d->condition_error, first_error, sizeof(first_error));
         *event = selected;
         d->skip_condition = !stop;
     }

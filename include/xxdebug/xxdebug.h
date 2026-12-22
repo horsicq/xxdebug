@@ -373,6 +373,9 @@ typedef struct xxdebug_event {
             uint64_t data_address; /* WATCHPOINT: accessed address       */
             uint32_t data_size;
             int is_write;
+            /* Decoded Memory watchpoints only. Both flags are set for
+             * read-modify-write operands. Hardware may lack this detail. */
+            int is_read;
         } breakpoint;
         struct {          /* SINGLE_STEP (raw, backend-level)   */
             uint64_t dr6; /* debug status; 0 when unknown       */

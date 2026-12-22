@@ -2069,6 +2069,11 @@ static xxdebug_status lx_list_threads(void *state, uint64_t *tids, size_t capaci
     for (i = 0; i < st->threads.count; ++i) {
         lx_thread *t = XXDEBUG_VEC_AT(&st->threads, lx_thread, i);
         if (t->new_thread || t->tid == st->service) continue; /* not an application thread */
+        /* The all-stop barrier may have collected a peer's final status
+         * before the event loop can deliver it. Keep the pending event,
+         * but do not offer a dead TID for register or stack inspection.
+         * A PTRACE_EVENT_EXIT stop is still inspectable. */
+        if (t->zombie || (t->has_pending && (WIFEXITED(t->pending_status) || WIFSIGNALED(t->pending_status)))) continue;
         if (tids != NULL && n < capacity) tids[n] = (uint64_t)t->tid;
         ++n;
     }
