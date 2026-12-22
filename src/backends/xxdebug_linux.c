@@ -20,6 +20,8 @@
 
 #include <dirent.h>
 #include <elf.h>
+#include <link.h>
+#include <sys/stat.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -85,6 +87,9 @@ typedef struct lx_state {
     int group_step;
     pid_t service, page_retry;
     uint64_t mailbox, page_base, page_length;
+    uint64_t auto_base, auto_length, service_stack, service_size;
+    xxpage_plan pages, armed;
+    int auto_requested;
     unsigned guard;
     long monitor, requested;
     int exitkill;
@@ -455,6 +460,8 @@ static void lx_reset(lx_state *st)
     st->pid = 0;
     st->exited = 0;
     st->attached = 0;
+    st->auto_requested = 0;
+    st->auto_base = st->auto_length = 0;
     st->initial_pending = 0;
     st->exit_pending = 0;
     st->break_requested = 0;
@@ -462,6 +469,48 @@ static void lx_reset(lx_state *st)
     st->group_step = 0;
     st->poll_next = 0;
     st->page_retry = st->service = st->guard = 0;
+}
+
+/* Only the matching debugger runtime beside this executable is supported.
+ * Never modify the debugger environment or replace a user's loader setup. */
+static int lx_auto_runtime(const char *path, char *env, size_t cap)
+{
+    if (!path || *path != '/' || getenv("LD_PRELOAD")) return 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return 0;
+    struct stat target;
+    ElfW(Ehdr) hdr;
+    int valid = !fstat(fd, &target) && S_ISREG(target.st_mode) && !(target.st_mode & (S_ISUID | S_ISGID)) &&
+                read(fd, &hdr, sizeof(hdr)) == sizeof(hdr) && !memcmp(hdr.e_ident, ELFMAG, SELFMAG) &&
+                hdr.e_ident[EI_CLASS] == (sizeof(void *) == 8 ? ELFCLASS64 : ELFCLASS32) &&
+                hdr.e_phentsize == sizeof(ElfW(Phdr)) && hdr.e_phnum <= 1024;
+    int dynamic = 0;
+    for (unsigned i = 0; valid && i < hdr.e_phnum; ++i) {
+        ElfW(Phdr) ph;
+        if (pread(fd, &ph, sizeof(ph), hdr.e_phoff + i * sizeof(ph)) != sizeof(ph)) break;
+        if (ph.p_type == PT_INTERP) {
+            char interp[PATH_MAX];
+            if (ph.p_filesz > 1 && ph.p_filesz <= sizeof(interp) &&
+                pread(fd, interp, ph.p_filesz, ph.p_offset) == (ssize_t)ph.p_filesz && !interp[ph.p_filesz - 1])
+                dynamic = strstr(interp, "/ld-linux") != NULL;
+            break;
+        }
+    }
+    close(fd);
+    if (!dynamic) return 0;
+    char exe[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe));
+    if (n <= 0 || (size_t)n >= sizeof(exe)) return 0;
+    exe[n] = 0;
+    char *slash = strrchr(exe, '/');
+    if (!slash) return 0;
+    *slash = 0;
+    if (strpbrk(exe, " :\t\n$")) return 0;
+    const char prefix[] = "LD_PRELOAD=";
+    int written = snprintf(env, cap, "%s%s/libxxdebug_autopages.so", prefix, exe);
+    struct stat helper;
+    return written > 0 && (size_t)written < cap && !stat(env + sizeof(prefix) - 1, &helper) && S_ISREG(helper.st_mode) &&
+           !(helper.st_mode & (S_IWGRP | S_IWOTH)) && (helper.st_uid == geteuid() || helper.st_uid == 0);
 }
 
 static xxdebug_status lx_launch(void *state, const xxdebug_launch_options *opts)
@@ -538,9 +587,23 @@ static xxdebug_status lx_launch(void *state, const xxdebug_launch_options *opts)
         errno = error;
         return os_fail(st);
     }
+    char runtime[PATH_MAX + 32];
+    char **child_env = NULL;
+    if ((opts->flags & XXDEBUG_LAUNCH_AUTO_PAGES) && lx_auto_runtime(path, runtime, sizeof(runtime))) {
+        extern char **environ;
+        size_t count = 0;
+        while (environ[count]) ++count;
+        child_env = calloc(count + 2, sizeof(*child_env));
+        if (child_env) {
+            memcpy(child_env, environ, count * sizeof(*child_env));
+            child_env[count] = runtime;
+            st->auto_requested = 1;
+        }
+    }
     pid = fork();
     if (pid < 0) {
         int error = errno;
+        free(child_env);
         close(err_pipe[0]);
         close(err_pipe[1]);
         for (int i = 0; i < 3; ++i)
@@ -563,7 +626,8 @@ static xxdebug_status lx_launch(void *state, const xxdebug_launch_options *opts)
         } else if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0) {
             e = errno;
         } else {
-            if (strchr(path, '/') != NULL) execv(path, (char *const *)argv);
+            if (child_env) execve(path, (char *const *)argv, child_env);
+            else if (strchr(path, '/') != NULL) execv(path, (char *const *)argv);
             else execvp(path, (char *const *)argv);
             e = errno;
         }
@@ -573,6 +637,7 @@ static xxdebug_status lx_launch(void *state, const xxdebug_launch_options *opts)
     }
     for (int i = 0; i < 3; ++i)
         if (stdio_copy[i] >= 0) close(stdio_copy[i]);
+    free(child_env);
     close(err_pipe[1]);
     if (read(err_pipe[0], &child_errno, sizeof(child_errno)) != (ssize_t)sizeof(child_errno)) {
         child_errno = 0; /* EOF: exec succeeded */
@@ -665,12 +730,59 @@ static xxdebug_status lx_attach(void *state, uint64_t pid64)
 
 static int lx_restore_guard(lx_state *st);
 
+static int lx_guard_contains(const lx_state *st, uint64_t address)
+{
+    if (!st->auto_base) return address - st->page_base < st->page_length;
+    for (unsigned i = 0; i < st->armed.count; ++i)
+        if (address - st->armed.address[i] < st->page_length) return 1;
+    return 0;
+}
+
+/* A sibling may reach its own page fault before our all-stop SIGSTOP
+ * arrives. Restoring the page suppresses that fault, but simply detaching
+ * would let the queued SIGSTOP suspend the whole untraced process.
+ * Consume only a thread-directed stop sent by this debugger. Do not send
+ * SIGCONT to the group: it could override an independent job-control stop. */
+static int lx_drain_page_stop(lx_state *st, lx_thread *t)
+{
+#ifdef PTRACE_PEEKSIGINFO
+    if (!st->service || !t->sigstops_expected || t->has_pending || t->zombie || !t->stopped) return 1;
+    siginfo_t info;
+    if (ptrace(PTRACE_GETSIGINFO, t->tid, NULL, &info) < 0 || info.si_signo != SIGSEGV ||
+        info.si_code != SEGV_ACCERR || !lx_guard_contains(st, (uintptr_t)info.si_addr)) return 1;
+    struct { uint64_t off; uint32_t flags; int32_t nr; } peek = {0, 0, 1};
+    if (ptrace(PTRACE_PEEKSIGINFO, t->tid, &peek, &info) != 1 || info.si_signo != SIGSTOP ||
+        info.si_code != SI_TKILL || info.si_pid != getpid()) return 1;
+
+    /* Delivery of the pending stop precedes instruction retry. Bound the
+     * retry to one instruction if a concurrent SIGCONT cancels the stop. */
+    if (ptrace(PTRACE_SINGLESTEP, t->tid, NULL, NULL) < 0) return 0;
+    int status;
+    pid_t got;
+    do got = waitpid(t->tid, &status, __WALL); while (got < 0 && errno == EINTR);
+    if (got < 0) return 0;
+    if (WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP && !(status >> 16)) {
+        --t->sigstops_expected;
+    } else {
+        t->has_pending = 1;
+        t->pending_status = status;
+    }
+#else
+    (void)st;
+    (void)t;
+#endif
+    return 1;
+}
+
 static xxdebug_status lx_detach(void *state)
 {
     lx_state *st = (lx_state *)state;
     size_t i;
 
     if (!lx_restore_guard(st)) return os_fail(st);
+    for (i = 0; i < st->threads.count; ++i) {
+        if (!lx_drain_page_stop(st, XXDEBUG_VEC_AT(&st->threads, lx_thread, i))) return os_fail(st);
+    }
     for (i = 0; i < st->threads.count; ++i) {
         lx_thread *t = XXDEBUG_VEC_AT(&st->threads, lx_thread, i);
         int sig = t->has_pending && WIFSTOPPED(t->pending_status) && WSTOPSIG(t->pending_status) != SIGSTOP && WSTOPSIG(t->pending_status) != (SIGTRAP | 0x80) && WSTOPSIG(t->pending_status) != SIGTRAP
@@ -907,7 +1019,11 @@ static int lx_page_command(lx_state *st, unsigned command)
     pid_t tid = st->service;
     if (!tid) return 0;
     uintptr_t slot = st->mailbox + offsetof(xxpage_message, command);
-    /* The protocol writes only the command word of the registered mailbox. */
+    if (st->auto_base && command != XXPAGE_RESTORE) {
+        if (xxdebug_io_write((struct xx_io_device *)st->mem_io, st->mailbox + offsetof(xxpage_auto, plan),
+                             &st->pages, sizeof(st->pages)) != sizeof(st->pages)) return 0;
+        st->armed = st->pages;
+    }
     if (ptrace(PTRACE_POKEDATA, tid, (void *)slot, (void *)(uintptr_t)command) < 0 ||
         ptrace(PTRACE_CONT, tid, NULL, NULL) < 0) return 0;
     long start = lx_now_ms();
@@ -926,7 +1042,7 @@ static int lx_page_command(lx_state *st, unsigned command)
     uint32_t err = 0;
     if (xxdebug_io_read((struct xx_io_device *)st->mem_io, st->mailbox + offsetof(xxpage_message, error), &err, sizeof(err)) != sizeof(err)) return 0;
     if (err) { errno = (int)err; return 0; }
-    st->guard = command == XXPAGE_RESTORE ? 0 : command;
+    st->guard = command == XXPAGE_RESTORE ? 0 : command & 0xff;
     return 1;
 }
 
@@ -939,10 +1055,12 @@ static int lx_registered_rw(lx_state *st, uint64_t base, uint64_t length)
     unsigned long long lo, hi;
     char perms[5];
     int ok = 0;
+    uint64_t cursor = base;
     while (fgets(line, sizeof(line), f)) {
-        if (sscanf(line, "%llx-%llx %4s", &lo, &hi, perms) == 3 && lo <= base && hi >= base + length) {
-            ok = !strcmp(perms, "rw-p");
-            break;
+        if (sscanf(line, "%llx-%llx %4s", &lo, &hi, perms) == 3 && lo <= cursor && cursor < hi) {
+            if (strcmp(perms, "rw-p")) break;
+            cursor = hi;
+            if (cursor >= base + length) { ok = 1; break; }
         }
     }
     fclose(f);
@@ -965,11 +1083,22 @@ static int lx_register_service(lx_state *st, pid_t tid, const siginfo_t *info)
     if (page <= 0 || mailbox > UINTPTR_MAX - sizeof(msg) || mailbox % sizeof(long) ||
         !lx_registered_rw(st, mailbox, sizeof(msg)) ||
         xxdebug_io_read((struct xx_io_device *)st->mem_io, mailbox, &msg, sizeof(msg)) != sizeof(msg) ||
-        msg.magic != XXDEBUG_PAGE_MAGIC || !msg.base || !msg.length || msg.length > UINTPTR_MAX - msg.base ||
+        (msg.magic != XXDEBUG_PAGE_MAGIC && !(st->auto_requested && msg.magic == XXDEBUG_AUTO_MAGIC)) || !msg.base || !msg.length || msg.length > UINTPTR_MAX - msg.base ||
         msg.base % page || msg.length % page || !lx_registered_rw(st, msg.base, msg.length) ||
         (mailbox < msg.base + msg.length && msg.base < mailbox + sizeof(msg))) return 0;
+    if (msg.magic == XXDEBUG_AUTO_MAGIC) {
+        xxpage_auto channel;
+        if (mailbox > UINTPTR_MAX - sizeof(channel) || !lx_registered_rw(st, mailbox, sizeof(channel)) ||
+            xxdebug_io_read((struct xx_io_device *)st->mem_io, mailbox, &channel, sizeof(channel)) != sizeof(channel) ||
+            !channel.stack || !channel.stack_size || channel.stack_size > UINTPTR_MAX - channel.stack) return 0;
+        st->service_stack = channel.stack;
+        st->service_size = channel.stack_size;
+        st->armed.count = 0;
+    }
     st->service = tid;
     st->mailbox = mailbox;
+    st->auto_base = msg.magic == XXDEBUG_AUTO_MAGIC ? msg.base : 0;
+    st->auto_length = msg.length;
     st->page_base = msg.base;
     st->page_length = msg.length;
     return lx_page_command(st, XXPAGE_RESTORE) ? 1 : -1;
@@ -981,9 +1110,9 @@ static int lx_guard_fault(lx_state *st, pid_t tid)
     uint64_t ip;
     if (!st->guard || ptrace(PTRACE_GETSIGINFO, tid, NULL, &info) < 0 ||
         info.si_signo != SIGSEGV || info.si_code != SEGV_ACCERR ||
-        (uintptr_t)info.si_addr - st->page_base >= st->page_length) return 0;
+        !lx_guard_contains(st, (uintptr_t)info.si_addr)) return 0;
     /* The original mapping was not executable. Never consume a real NX fault. */
-    return lx_fill_regs_ip(st, tid, &ip) && ip - st->page_base >= st->page_length;
+    return lx_fill_regs_ip(st, tid, &ip) && !lx_guard_contains(st, ip);
 }
 
 static int lx_restore_guard(lx_state *st)
@@ -1013,7 +1142,38 @@ int xxdebug_linux_page_mode(void *state)
 {
     lx_state *st = state;
     if (!st->service || st->exited) return 0;
-    return xxdebug_monitor_pages(st->owner, st->page_base, st->page_length);
+    if (st->guard) return st->guard; /* The active page is no longer RW. */
+    if (!st->auto_base) return xxdebug_monitor_pages(st->owner, st->page_base, st->page_length, NULL);
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return 0;
+    int command = xxdebug_monitor_pages(st->owner, 0, page, &st->pages);
+    if (!command) return 0;
+
+    /* Validate the whole plan against one snapshot while peers are stopped.
+     * pthread stacks and large malloc allocations are anonymous on Linux. */
+    char path[64], line[4096];
+    snprintf(path, sizeof(path), "/proc/%d/maps", st->pid);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    unsigned matched = 0;
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long long lo, hi;
+        char perms[5], name[64] = "";
+        int n = sscanf(line, "%llx-%llx %4s %*s %*s %*s %63s", &lo, &hi, perms, name);
+        if (n < 3 || strcmp(perms, "rw-p")) continue;
+        int local = !name[0] || !strcmp(name, "[heap]") || !strcmp(name, "[stack]") ||
+                    !strncmp(name, "[anon:", 6) || !strncmp(name, "[stack:", 7);
+        for (unsigned i = 0; i < st->pages.count; ++i) {
+            uint64_t a = st->pages.address[i];
+            if (!a || a < lo || a >= hi || hi - a < (uint64_t)page) continue;
+            if (!local && a - st->auto_base >= st->auto_length) continue;
+            if ((a < st->service_stack + st->service_size && a + page > st->service_stack) ||
+                (a < st->mailbox + sizeof(xxpage_auto) && a + page > st->mailbox)) continue;
+            ++matched;
+        }
+    }
+    fclose(f);
+    return matched == st->pages.count ? command : 0;
 }
 
 /*
@@ -1473,6 +1633,7 @@ static xxdebug_status lx_resume(void *state, xxdebug_resume_mode mode, uint64_t 
     if (st->group_step) {
         int command = xxdebug_linux_page_mode(st);
         if (command) {
+            if (st->auto_base) st->page_length = (uint64_t)sysconf(_SC_PAGESIZE);
             if (!lx_page_command(st, command)) return os_fail(st);
             st->group_step = 0;
         }

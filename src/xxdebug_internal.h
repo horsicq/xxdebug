@@ -19,7 +19,8 @@ typedef struct xxdebug_step_sample {
     int write;
 } xxdebug_step_sample;
 
-int xxdebug_monitor_pages(xxdebug *d, uint64_t base, uint64_t size);
+struct xxpage_plan;
+int xxdebug_monitor_pages(xxdebug *d, uint64_t base, uint64_t size, struct xxpage_plan *plan);
 int xxdebug_linux_page_mode(void *state);
 void xxdebug_monitor_capture(xxdebug *d, uint64_t tid, xxdebug_step_sample *sample);
 void xxdebug_monitor_retry(xxdebug *d, uint64_t tid, const xxdebug_step_sample *sample);

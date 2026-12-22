@@ -436,6 +436,7 @@ typedef uint32_t xxdebug_launch_flags;
 #define XXDEBUG_LAUNCH_CAPTURE_OUTPUT                                        \
     UINT32_C(4)                                   /* emulator: OUTPUT events \
                                                      instead of host stdout */
+#define XXDEBUG_LAUNCH_AUTO_PAGES UINT32_C(32) /* Linux: opt in to launch-time ELF data page monitoring */
 #define XXDEBUG_LAUNCH_NO_EXITKILL UINT32_C(16) /* Linux: omit PTRACE_O_EXITKILL */
 #define XXDEBUG_LAUNCH_REDIRECT_STDIO UINT32_C(8) /* native POSIX: child-only stdio descriptors */
 
