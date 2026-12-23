@@ -269,10 +269,74 @@ static int lx_has_image(const xxdebug_vec *v, uint64_t base, const char *path)
     return 0;
 }
 
+/* A data-only shared library has no executable map. Check the ELF header
+ * already in the target, only for adjacent private RO and RW file mappings.
+ * Ordinary mapped data and executable images with temporarily removed X
+ * permissions must not become data-only modules. */
+static int lx_data_image(lx_state *st, uint64_t base, uint64_t span)
+{
+    unsigned char page[4096];
+    if (!st->mem_io || span < sizeof(page) ||
+        xxdebug_io_read((struct xx_io_device *)st->mem_io, base, page, sizeof(page)) != sizeof(page) ||
+        memcmp(page, ELFMAG, SELFMAG) || page[EI_DATA] != ELFDATA2LSB || page[EI_VERSION] != EV_CURRENT) return 0;
+    uint64_t offset;
+    size_t count, size;
+    if (page[EI_CLASS] == ELFCLASS64) {
+        Elf64_Ehdr h;
+        memcpy(&h, page, sizeof(h));
+        if (h.e_type != ET_DYN || h.e_machine != EM_X86_64 || h.e_ehsize != sizeof(h) ||
+            h.e_phoff < sizeof(h) || h.e_phentsize != sizeof(Elf64_Phdr)) return 0;
+        offset = h.e_phoff;
+        count = h.e_phnum;
+        size = sizeof(Elf64_Phdr);
+    } else if (page[EI_CLASS] == ELFCLASS32) {
+        Elf32_Ehdr h;
+        memcpy(&h, page, sizeof(h));
+        if (h.e_type != ET_DYN || h.e_machine != EM_386 || h.e_ehsize != sizeof(h) ||
+            h.e_phoff < sizeof(h) || h.e_phentsize != sizeof(Elf32_Phdr)) return 0;
+        offset = h.e_phoff;
+        count = h.e_phnum;
+        size = sizeof(Elf32_Phdr);
+    } else return 0;
+    if (offset > sizeof(page) || count > (sizeof(page) - offset) / size) return 0;
+    int dynamic = 0, header = 0, writable = 0;
+    for (size_t i = 0; i < count; ++i, offset += size) {
+        uint32_t type, flags;
+        uint64_t address, bytes;
+        if (page[EI_CLASS] == ELFCLASS64) {
+            Elf64_Phdr p;
+            memcpy(&p, page + offset, sizeof(p));
+            type = p.p_type;
+            flags = p.p_flags;
+            address = p.p_vaddr;
+            bytes = p.p_filesz;
+        } else {
+            Elf32_Phdr p;
+            memcpy(&p, page + offset, sizeof(p));
+            type = p.p_type;
+            flags = p.p_flags;
+            address = p.p_vaddr;
+            bytes = p.p_filesz;
+        }
+        if (type == PT_INTERP) return 0;
+        if (type != PT_LOAD && type != PT_DYNAMIC) continue;
+        if (address > span || bytes > span - address) return 0;
+        if (type == PT_DYNAMIC) dynamic = bytes != 0;
+        else {
+            if (flags & PF_X) return 0;
+            if (!address && bytes) header = 1;
+            if ((flags & PF_W) && bytes) writable = 1;
+        }
+    }
+    return dynamic && header && writable;
+}
+
 static int lx_read_images(lx_state *st, xxdebug_vec *result, int full)
 {
     char path[64], line[PATH_MAX + 256];
     xxdebug_vec now;
+    char candidate[PATH_MAX + 256];
+    uint64_t first = 0, next = 0;
     FILE *fp;
     snprintf(path, sizeof(path), "/proc/%d/maps", (int)st->pid);
     fp = fopen(path, "r");
@@ -296,11 +360,25 @@ static int lx_read_images(lx_state *st, xxdebug_vec *result, int full)
                 continue;
             }
         }
-        if (perms[2] != 'x' || (!full && !strcmp(file, st->exe_path)) || lx_has_image(&now, start - offset, file)) continue;
+        uint64_t base = start - offset;
+        if (full && !strcmp(perms, "r--p")) {
+            if (!offset) {
+                first = start;
+                next = end;
+                strcpy(candidate, file);
+            } else if (next && start == next && !strcmp(candidate, file)) next = end;
+            continue;
+        }
+        if (perms[2] != 'x') {
+            if (!full || !next || start != next || strcmp(perms, "rw-p") || strcmp(candidate, file) ||
+                !lx_data_image(st, first, end - first)) continue;
+            base = first;
+        }
+        if ((!full && !strcmp(file, st->exe_path)) || lx_has_image(&now, base, file)) continue;
         m = xxdebug_vec_push(&now);
         if (!m || !(m->path = xxdebug_strdup(file))) goto failed;
-        m->base = start - offset;
-        m->code = start;
+        m->base = base;
+        m->code = perms[2] == 'x' ? start : 0;
         m->end = end;
     }
     if (ferror(fp)) goto failed;

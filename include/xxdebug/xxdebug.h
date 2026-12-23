@@ -655,7 +655,8 @@ typedef void (*xxdebug_image_fn)(void *user, const char *path, uint64_t base, ui
 XXDEBUG_API int xxdebug_visit_linux_images(xxdebug *debugger, xxdebug_image_fn visit, void *user);
 /* Includes the main ELF. End is exclusive and includes file-backed data. */
 XXDEBUG_API int xxdebug_visit_linux_modules(xxdebug *debugger, xxdebug_image_fn visit, void *user);
-/* As above, also reports the first executable mapping for code navigation. */
+/* As above, also reports the first executable mapping for code navigation.
+ * A recognized data-only ELF shared object has code == 0. */
 typedef void (*xxdebug_module_fn)(void *user, const char *path, uint64_t base, uint64_t end, uint64_t code);
 XXDEBUG_API int xxdebug_visit_linux_modules_ex(xxdebug *debugger, xxdebug_module_fn visit, void *user);
 XXDEBUG_API uint64_t xxdebug_pid(const xxdebug *debugger);
