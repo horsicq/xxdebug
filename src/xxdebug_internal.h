@@ -69,6 +69,7 @@ void xxdebug_linux_events(void *state, int forks, int modules, int exits);
 xxdebug_status xxdebug_restore_fork_patches(xxdebug *debugger, void *child);
 xxdebug_status xxdebug_linux_fxsave(void *state, uint64_t tid, uint8_t bytes[512]);
 xxdebug_status xxdebug_windows_fxsave(void *state, uint64_t tid, uint8_t bytes[512]);
+uint64_t xxdebug_emul_flat_memory_size(void *state);
 xxdebug_status xxdebug_emul_fxsave(void *state, uint64_t tid, uint8_t bytes[512]);
 
 #endif

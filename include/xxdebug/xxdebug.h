@@ -121,6 +121,7 @@ typedef uint32_t xxdebug_format;
 #define XXDEBUG_FORMAT_AMIGA_HUNK UINT32_C(9)
 #define XXDEBUG_FORMAT_OS2_LX UINT32_C(10)
 #define XXDEBUG_FORMAT_WINDOWS_NE UINT32_C(11)
+#define XXDEBUG_FORMAT_DOS_EXE UINT32_C(12) /* Explicit MS-DOS loader, even for an extended MZ image. */
 
 /* General-purpose register indices; x86 encoding order. */
 enum {
@@ -696,6 +697,10 @@ XXDEBUG_API xxdebug_status xxdebug_get_mips_regs(xxdebug *debugger, uint64_t tid
 XXDEBUG_API xxdebug_status xxdebug_set_mips_regs(xxdebug *debugger, uint64_t tid, const xxdebug_mips_regs *regs);
 XXDEBUG_API xxdebug_status xxdebug_get_mips64_regs(xxdebug *debugger, uint64_t tid, xxdebug_mips64_regs *regs);
 XXDEBUG_API xxdebug_status xxdebug_set_mips64_regs(xxdebug *debugger, uint64_t tid, const xxdebug_mips64_regs *regs);
+/* Exclusive end of a known zero-based emulated address space. Zero means
+ * no bound is known. A nonzero value does not guarantee read permissions. */
+XXDEBUG_API uint64_t xxdebug_flat_memory_size(const xxdebug *debugger);
+
 XXDEBUG_API xxdebug_status xxdebug_get_m68k_regs(xxdebug *debugger, uint64_t tid, xxdebug_m68k_regs *regs);
 XXDEBUG_API xxdebug_status xxdebug_set_m68k_regs(xxdebug *debugger, uint64_t tid, const xxdebug_m68k_regs *regs);
 XXDEBUG_API xxdebug_status xxdebug_get_mode(xxdebug *debugger, uint64_t tid, xxdebug_mode *mode);

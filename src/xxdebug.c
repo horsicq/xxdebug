@@ -1999,6 +1999,17 @@ xxdebug_status xxdebug_write_memory(xxdebug *debugger, uint64_t address, const v
     return status;
 }
 
+uint64_t xxdebug_flat_memory_size(const xxdebug *debugger)
+{
+#ifdef XXDEBUG_HAVE_EMUL
+    if (debugger && debugger->target == XXDEBUG_TARGET_STOPPED && debugger->backend == xxdebug_backend_emul())
+        return xxdebug_emul_flat_memory_size(debugger->state);
+#else
+    (void)debugger;
+#endif
+    return 0;
+}
+
 xxdebug_status xxdebug_get_x86_fxsave(xxdebug *debugger, uint64_t tid, uint8_t bytes[512])
 {
     if (!debugger || !bytes) return XXDEBUG_E_INVALID_ARGUMENT;

@@ -121,7 +121,7 @@ static int ends_with_ci(const char *text, const char *suffix)
 static xxdebug_format detect_format(const char *path)
 {
     uint8_t header[0x40];
-    uint8_t pe[0x1a];
+    uint8_t pe[0x40];
     size_t got;
     FILE *file = fopen(path, "rb");
     xxdebug_format format = XXDEBUG_FORMAT_AUTO;
@@ -140,10 +140,12 @@ static xxdebug_format detect_format(const char *path)
             uint32_t lfanew = rd32(header + 0x3c);
             size_t count = lfanew && fseek(file, (long)lfanew, SEEK_SET) == 0 ? fread(pe, 1, sizeof(pe), file) : 0;
             if (count >= 2 && !memcmp(pe, "LX", 2)) format = XXDEBUG_FORMAT_OS2_LX;
-            else if (count >= 2 && !memcmp(pe, "NE", 2)) format = XXDEBUG_FORMAT_WINDOWS_NE;
-            else if (count >= 2 && !memcmp(pe, "LE", 2)) format = XXDEBUG_FORMAT_AUTO;
-            else if (count >= 4 && !memcmp(pe, "PE\0\0", 4) && count < sizeof(pe)) format = XXDEBUG_FORMAT_AUTO;
-            else if (count == sizeof(pe) && !memcmp(pe, "PE\0\0", 4)) {
+            else if (count >= 2 && !memcmp(pe, "NE", 2)) {
+                /* The Borland DOS extender starts in the MZ stub, as does LE. */
+                format = count == sizeof(pe) && pe[0x36] == 5 ? XXDEBUG_FORMAT_MZ : XXDEBUG_FORMAT_WINDOWS_NE;
+            }
+            else if (count >= 4 && !memcmp(pe, "PE\0\0", 4) && count < 26) format = XXDEBUG_FORMAT_AUTO;
+            else if (count >= 26 && !memcmp(pe, "PE\0\0", 4)) {
                 uint32_t machine = rd16(pe + 4);
                 uint32_t magic = rd16(pe + 24);
                 if ((machine == 0x14cu || machine == 0x1c0u || machine == 0x1c2u || machine == 0x1c4u) && magic == 0x10bu) format = XXDEBUG_FORMAT_PE32;
@@ -173,6 +175,7 @@ static xxemul_image_format to_emul_format(xxdebug_format format)
     switch (format) {
         case XXDEBUG_FORMAT_COM: return XXEMUL_IMAGE_COM;
         case XXDEBUG_FORMAT_MZ: return XXEMUL_IMAGE_MZ;
+        case XXDEBUG_FORMAT_DOS_EXE: return XXEMUL_IMAGE_DOS_EXE;
         case XXDEBUG_FORMAT_PE32: return XXEMUL_IMAGE_PE32;
         case XXDEBUG_FORMAT_PE64: return XXEMUL_IMAGE_PE64;
         case XXDEBUG_FORMAT_ELF32: return XXEMUL_IMAGE_ELF32;
@@ -362,6 +365,8 @@ static xxdebug_status emul_launch(void *state, const xxdebug_launch_options *opt
     /* PE process startup may first execute loader/TLS notifications. Capture
      * its real image entry before start_process changes the initial PC. */
     if ((format == XXDEBUG_FORMAT_PE32 || format == XXDEBUG_FORMAT_PE64) && !entryless_pe_dll(st->emu)) (void)xxemul_get_current_address(st->emu, &mapped_entry);
+    /* DOS_EXE selects the loader rules. The running process uses the MZ ABI. */
+    if (format == XXDEBUG_FORMAT_DOS_EXE) format = XXDEBUG_FORMAT_MZ;
     es = xxemul_start_process(st->emu, to_emul_format(format), st->path, st->working_directory, argc, argv);
     if (es != XXEMUL_STATUS_OK) {
         emul_unload(st);
@@ -712,6 +717,15 @@ static xxdebug_status emul_write_memory(void *state, uint64_t address, const voi
     return i == 0 ? XXDEBUG_E_ACCESS : XXDEBUG_OK;
 }
 
+uint64_t xxdebug_emul_flat_memory_size(void *state)
+{
+    emul_state *st = (emul_state *)state;
+    /* Other loaders may map stacks, libraries or runtime data outside the
+     * primary image. Only report an upper bound for a single flat map. */
+    if (!st || !st->emu || st->format != XXDEBUG_FORMAT_AMIGA_HUNK || xxemul_get_region_address(st->emu)) return 0;
+    return xxemul_get_region_size(st->emu);
+}
+
 xxdebug_status xxdebug_emul_fxsave(void *state, uint64_t tid, uint8_t bytes[512])
 {
     emul_state *st = state;
@@ -763,9 +777,13 @@ static xxdebug_status emul_set_regs(void *state, uint64_t tid, const xxdebug_x86
     }
     x86.ip = regs->ip & mask;
     x86.flags = regs->flags & UINT64_C(0xFFFFFFFF);
-    /* Segment registers are only writable in real mode, where they are
-     * plain values; protected-mode descriptors stay with the emulator. */
-    if (st->mode == XXDEBUG_MODE_X86_16) {
+    /* Win16 also uses 16-bit instructions, but its selectors refer to
+     * descriptors. Changing only the selector would leave a stale base. */
+    if (st->format == XXDEBUG_FORMAT_WINDOWS_NE || st->format == XXDEBUG_FORMAT_OS2_LX) {
+        for (i = 0; i < XXDEBUG_X86_SEG_COUNT; ++i) {
+            if (regs->seg[i] != x86.segment[i]) return XXDEBUG_E_UNSUPPORTED;
+        }
+    } else if (st->mode == XXDEBUG_MODE_X86_16) {
         for (i = 0; i < XXDEBUG_X86_SEG_COUNT; ++i) x86.segment[i] = regs->seg[i];
     }
     if (xxemul_is_halted(st->emu)) return XXDEBUG_E_STATE;
