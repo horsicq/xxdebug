@@ -69,7 +69,19 @@ void xxdebug_linux_events(void *state, int forks, int modules, int exits);
 xxdebug_status xxdebug_restore_fork_patches(xxdebug *debugger, void *child);
 xxdebug_status xxdebug_linux_fxsave(void *state, uint64_t tid, uint8_t bytes[512]);
 xxdebug_status xxdebug_windows_fxsave(void *state, uint64_t tid, uint8_t bytes[512]);
+uint64_t xxdebug_emul_range_end(void *state, uint64_t address, int code);
 uint64_t xxdebug_emul_flat_memory_size(void *state);
+xxdebug_status xxdebug_emul_probe_elf_initializer(const char *path, xxdebug_format format, uint64_t *entry, xxdebug_elf_function_fn visit, void *context);
+xxdebug_status xxdebug_emul_cil_probe(const char *path, unsigned *width);
+uint64_t xxdebug_emul_cil_range_end(void *state, uint64_t address, int code);
+xxdebug_status xxdebug_emul_cil_frame(void *state, size_t depth, xxdebug_cil_frame *frame);
+xxdebug_status xxdebug_emul_cil_value(void *state, size_t depth, xxdebug_cil_slot slot, size_t index, xxdebug_cil_value *value, int write);
+xxdebug_status xxdebug_emul_cil_decode(void *state, uint64_t address, char *text, size_t size, uint32_t *length);
+uint64_t xxdebug_emul_dex_range_end(void *state, uint64_t address, int code);
+xxdebug_status xxdebug_emul_dex_probe(const char *path, xxdebug_format format);
+xxdebug_status xxdebug_emul_dex_frame(void *state, size_t depth, xxdebug_dex_frame *frame, size_t first, uint32_t *words, size_t capacity);
+xxdebug_status xxdebug_emul_dex_set(void *state, size_t index, uint32_t word);
+xxdebug_status xxdebug_emul_dex_decode(void *state, uint64_t address, char *text, size_t size, uint32_t *length);
 xxdebug_status xxdebug_emul_fxsave(void *state, uint64_t tid, uint8_t bytes[512]);
 
 #endif

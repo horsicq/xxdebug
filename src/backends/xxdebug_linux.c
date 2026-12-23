@@ -2190,7 +2190,19 @@ static const xxdebug_backend lx_backend = {XXDEBUG_BACKEND_ABI,
                                            NULL,  /* MIPS64 get */
                                            NULL,  /* MIPS64 set */
                                            NULL,  /* MC68000 get */
-                                           NULL}; /* MC68000 set */
+                                           NULL,  /* MC68000 set */
+                                           NULL,  /* Z80 get */
+                                           NULL,  /* Z80 set */
+                                           NULL,  /* PPC get */
+                                           NULL,  /* PPC set */
+                                           NULL,  /* IA-64 get */
+                                           NULL,  /* IA-64 set */
+                                           NULL,  /* SPU get */
+                                           NULL,  /* SPU set */
+                                           NULL,  /* 6502 get */
+                                           NULL,  /* 6502 set */
+                                           NULL,  /* M680x get */
+                                           NULL}; /* M680x set */
 
 const xxdebug_backend *xxdebug_backend_linux(void)
 {

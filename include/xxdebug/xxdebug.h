@@ -58,9 +58,10 @@ extern "C" {
 
 #define XXDEBUG_VERSION_MAJOR 0
 #define XXDEBUG_VERSION_MINOR 2
-/* ABI 7 adds MC68000 register callbacks. ABI 6 added MIPS64, ABI 5 MIPS32,
+/* ABI 13 adds M680x callbacks. ABI 12 added MOS 6502. ABI 11 added SPU. ABI 10 added IA-64. ABI 9 added PowerPC, ABI 8 Z80/8080, ABI 7 MC68000,
+ * ABI 6 MIPS64, ABI 5 MIPS32,
  * ABI 4 ARM32, and ABI 3 the image-base override. Recompile backends/clients. */
-#define XXDEBUG_BACKEND_ABI 7u
+#define XXDEBUG_BACKEND_ABI 13u
 
 typedef struct xxdebug xxdebug;
 
@@ -100,6 +101,20 @@ typedef uint32_t xxdebug_mode;
 #define XXDEBUG_MODE_ARM64 UINT32_C(0x1040)
 #define XXDEBUG_MODE_ARM64E UINT32_C(0x2040)
 #define XXDEBUG_MODE_M68K UINT32_C(0x301)
+#define XXDEBUG_MODE_CIL32 UINT32_C(0xa02)
+#define XXDEBUG_MODE_CIL64 UINT32_C(0xa03)
+#define XXDEBUG_MODE_DALVIK UINT32_C(0xa01)
+#define XXDEBUG_MODE_MC6800 UINT32_C(0x901)
+#define XXDEBUG_MODE_MC6809 UINT32_C(0x902)
+#define XXDEBUG_MODE_MOS6502 UINT32_C(0x801)
+#define XXDEBUG_MODE_SPU UINT32_C(0x701)
+#define XXDEBUG_MODE_IA64 UINT32_C(0x601)
+#define XXDEBUG_MODE_PPC32_BE UINT32_C(0x501)
+#define XXDEBUG_MODE_PPC32_LE UINT32_C(0x502)
+#define XXDEBUG_MODE_PPC64_BE UINT32_C(0x503)
+#define XXDEBUG_MODE_PPC64_LE UINT32_C(0x504)
+#define XXDEBUG_MODE_Z80 UINT32_C(0x401)
+#define XXDEBUG_MODE_8080 UINT32_C(0x402)
 #define XXDEBUG_MODE_MIPS32 UINT32_C(0x201)
 #define XXDEBUG_MODE_MIPS32_BE UINT32_C(0x202)
 #define XXDEBUG_MODE_MIPS64 UINT32_C(0x203)
@@ -122,6 +137,17 @@ typedef uint32_t xxdebug_format;
 #define XXDEBUG_FORMAT_OS2_LX UINT32_C(10)
 #define XXDEBUG_FORMAT_WINDOWS_NE UINT32_C(11)
 #define XXDEBUG_FORMAT_DOS_EXE UINT32_C(12) /* Explicit MS-DOS loader, even for an extended MZ image. */
+#define XXDEBUG_FORMAT_ATARI_PRG UINT32_C(13)
+#define XXDEBUG_FORMAT_CPM_Z80 UINT32_C(14)
+#define XXDEBUG_FORMAT_CPM_8080 UINT32_C(15)
+#define XXDEBUG_FORMAT_CBM_PRG UINT32_C(16)
+/* Dalvik accepts an optional static method selector in argv[1], e.g.
+ * LDemo;->main()I. Default is the first static main()I or main()V. */
+#define XXDEBUG_FORMAT_DEX UINT32_C(19)
+#define XXDEBUG_FORMAT_APK UINT32_C(20)
+#define XXDEBUG_FORMAT_CIL UINT32_C(21)
+#define XXDEBUG_FORMAT_S19_6800 UINT32_C(17)
+#define XXDEBUG_FORMAT_S19_6809 UINT32_C(18)
 
 /* General-purpose register indices; x86 encoding order. */
 enum {
@@ -237,6 +263,47 @@ typedef struct xxdebug_m68k_regs {
     uint32_t d[8], a[8], pc, usp, ssp;
     uint16_t sr;
 } xxdebug_m68k_regs;
+
+/* Primary 8-bit register bank. IX and IY only exist on Z80. */
+typedef struct xxdebug_z80_regs {
+    xxdebug_mode mode;
+    uint16_t pc, sp, bc, de, hl, ix, iy;
+    uint8_t a, f;
+} xxdebug_z80_regs;
+
+/* Classic PowerPC scalar state. PPC32 values are zero extended. */
+typedef struct xxdebug_ppc_regs {
+    xxdebug_mode mode;
+    uint64_t gpr[32], pc, lr, ctr;
+    uint32_t cr, xer;
+} xxdebug_ppc_regs;
+
+/* Logical IA-64 frame. R32..R(31+sof) address the current stacked registers.
+ * IP is the 16-byte bundle base plus slot 0, 1 or 2. SOF and SOL are read-only. */
+typedef struct xxdebug_ia64_regs {
+    uint64_t gr[128], br[8], ip, predicates, pfs;
+    uint8_t sof, sol;
+} xxdebug_ia64_regs;
+
+/* SPU vector bytes are big-endian. The preferred scalar is in bytes 0..3.
+ * STOP is a read-only indication of the last stop instruction. */
+typedef struct xxdebug_spu_regs {
+    uint8_t gpr[128][16];
+    uint32_t pc, stop_code;
+} xxdebug_spu_regs;
+
+/* S is the 8-bit stack register. The next push writes to $0100 + S. */
+typedef struct xxdebug_mos6502_regs {
+    uint16_t pc;
+    uint8_t a, x, y, s, p;
+} xxdebug_mos6502_regs;
+
+/* S holds the architectural stack register. Y/U/DP are MC6809 only. */
+typedef struct xxdebug_m680x_regs {
+    xxdebug_mode mode;
+    uint16_t pc, s, x, y, u;
+    uint8_t a, b, cc, dp;
+} xxdebug_m680x_regs;
 
 /* ------------------------------------------------------------------------ */
 /*  Breakpoints                                                             */
@@ -497,6 +564,14 @@ typedef uint32_t xxdebug_caps;
 #define XXDEBUG_CAP_READ_BREAKPOINTS UINT32_C(0x200)        /* owned HW read-only checks; requires DATA_BREAKPOINTS */
 #define XXDEBUG_CAP_HIDDEN_DATA_BREAKPOINTS UINT32_C(0x400) /* owned hidden read/write/read-write; requires HIDDEN_BREAKPOINTS */
 #define XXDEBUG_CAP_HW_EXECUTE_BREAKPOINTS UINT32_C(0x800)  /* owned HW execution checks */
+#define XXDEBUG_CAP_CIL UINT32_C(0x200000)
+#define XXDEBUG_CAP_DALVIK UINT32_C(0x100000)
+#define XXDEBUG_CAP_S19 UINT32_C(0x80000)
+#define XXDEBUG_CAP_CBM_PRG UINT32_C(0x40000)
+#define XXDEBUG_CAP_SPU_ELF UINT32_C(0x20000) /* Standalone SPU ELF32 */
+#define XXDEBUG_CAP_IA64_PE UINT32_C(0x10000) /* IA-64 PE32+ entry descriptors */
+#define XXDEBUG_CAP_PPC_ELF UINT32_C(0x8000) /* Static PowerPC Linux ELF */
+#define XXDEBUG_CAP_CPM UINT32_C(0x4000) /* CP/M COM on Z80 and Intel 8080 */
 #define XXDEBUG_CAP_STEP_POINTS UINT32_C(0x2000) /* per-thread instruction monitoring, native x86 */
 #define XXDEBUG_CAP_SOFTWARE_ENCODINGS UINT32_C(0x1000)     /* native x86 core patches; verified origin metadata */
 
@@ -576,6 +651,18 @@ typedef struct xxdebug_backend {
     /* ABI 7 optional MC68000 callbacks. */
     xxdebug_status (*get_m68k_regs)(void *state, uint64_t tid, xxdebug_m68k_regs *regs);
     xxdebug_status (*set_m68k_regs)(void *state, uint64_t tid, const xxdebug_m68k_regs *regs);
+    xxdebug_status (*get_z80_regs)(void *state, uint64_t tid, xxdebug_z80_regs *regs);
+    xxdebug_status (*set_z80_regs)(void *state, uint64_t tid, const xxdebug_z80_regs *regs);
+    xxdebug_status (*get_ppc_regs)(void *state, uint64_t tid, xxdebug_ppc_regs *regs);
+    xxdebug_status (*set_ppc_regs)(void *state, uint64_t tid, const xxdebug_ppc_regs *regs);
+    xxdebug_status (*get_ia64_regs)(void *state, uint64_t tid, xxdebug_ia64_regs *regs);
+    xxdebug_status (*set_ia64_regs)(void *state, uint64_t tid, const xxdebug_ia64_regs *regs);
+    xxdebug_status (*get_spu_regs)(void *state, uint64_t tid, xxdebug_spu_regs *regs);
+    xxdebug_status (*set_spu_regs)(void *state, uint64_t tid, const xxdebug_spu_regs *regs);
+    xxdebug_status (*get_mos6502_regs)(void *state, uint64_t tid, xxdebug_mos6502_regs *regs);
+    xxdebug_status (*set_mos6502_regs)(void *state, uint64_t tid, const xxdebug_mos6502_regs *regs);
+    xxdebug_status (*get_m680x_regs)(void *state, uint64_t tid, xxdebug_m680x_regs *regs);
+    xxdebug_status (*set_m680x_regs)(void *state, uint64_t tid, const xxdebug_m680x_regs *regs);
 } xxdebug_backend;
 
 /* Built-in engines. A backend that is not compiled for this host returns
@@ -697,12 +784,84 @@ XXDEBUG_API xxdebug_status xxdebug_get_mips_regs(xxdebug *debugger, uint64_t tid
 XXDEBUG_API xxdebug_status xxdebug_set_mips_regs(xxdebug *debugger, uint64_t tid, const xxdebug_mips_regs *regs);
 XXDEBUG_API xxdebug_status xxdebug_get_mips64_regs(xxdebug *debugger, uint64_t tid, xxdebug_mips64_regs *regs);
 XXDEBUG_API xxdebug_status xxdebug_set_mips64_regs(xxdebug *debugger, uint64_t tid, const xxdebug_mips64_regs *regs);
+/* Exclusive end of the emulated range containing address, or zero when
+ * unknown. For managed code the range is limited to the current method. */
+XXDEBUG_API uint64_t xxdebug_emulated_range_end(xxdebug *debugger, uint64_t address, int code);
+
 /* Exclusive end of a known zero-based emulated address space. Zero means
  * no bound is known. A nonzero value does not guarantee read permissions. */
 XXDEBUG_API uint64_t xxdebug_flat_memory_size(const xxdebug *debugger);
 
 XXDEBUG_API xxdebug_status xxdebug_get_m68k_regs(xxdebug *debugger, uint64_t tid, xxdebug_m68k_regs *regs);
 XXDEBUG_API xxdebug_status xxdebug_set_m68k_regs(xxdebug *debugger, uint64_t tid, const xxdebug_m68k_regs *regs);
+XXDEBUG_API xxdebug_status xxdebug_get_z80_regs(xxdebug *debugger, uint64_t tid, xxdebug_z80_regs *regs);
+XXDEBUG_API xxdebug_status xxdebug_set_z80_regs(xxdebug *debugger, uint64_t tid, const xxdebug_z80_regs *regs);
+XXDEBUG_API xxdebug_status xxdebug_get_ppc_regs(xxdebug *debugger, uint64_t tid, xxdebug_ppc_regs *regs);
+XXDEBUG_API xxdebug_status xxdebug_set_ppc_regs(xxdebug *debugger, uint64_t tid, const xxdebug_ppc_regs *regs);
+XXDEBUG_API xxdebug_status xxdebug_get_ia64_regs(xxdebug *debugger, uint64_t tid, xxdebug_ia64_regs *regs);
+XXDEBUG_API xxdebug_status xxdebug_set_ia64_regs(xxdebug *debugger, uint64_t tid, const xxdebug_ia64_regs *regs);
+XXDEBUG_API xxdebug_status xxdebug_get_spu_regs(xxdebug *debugger, uint64_t tid, xxdebug_spu_regs *regs);
+XXDEBUG_API xxdebug_status xxdebug_set_spu_regs(xxdebug *debugger, uint64_t tid, const xxdebug_spu_regs *regs);
+XXDEBUG_API xxdebug_status xxdebug_get_mos6502_regs(xxdebug *debugger, uint64_t tid, xxdebug_mos6502_regs *regs);
+XXDEBUG_API xxdebug_status xxdebug_set_mos6502_regs(xxdebug *debugger, uint64_t tid, const xxdebug_mos6502_regs *regs);
+/* The CIL virtual image starts at 0x10000 and uses PE file offsets.
+ * A synthetic stack contains the PC of each frame, youngest first.
+ * Evaluation slots use bottom-based indices. BYREF has no exposed address. */
+typedef struct xxdebug_cil_frame {
+    uint32_t pc, sp, method_base, code_size, token;
+    unsigned pointer_size, stack_words;
+    size_t arguments, locals, values;
+} xxdebug_cil_frame;
+typedef enum xxdebug_cil_slot {
+    XXDEBUG_CIL_ARGUMENT, XXDEBUG_CIL_LOCAL, XXDEBUG_CIL_STACK
+} xxdebug_cil_slot;
+typedef enum xxdebug_cil_kind {
+    XXDEBUG_CIL_VOID, XXDEBUG_CIL_I4, XXDEBUG_CIL_I8, XXDEBUG_CIL_F, XXDEBUG_CIL_OBJECT, XXDEBUG_CIL_NATIVE, XXDEBUG_CIL_BYREF
+} xxdebug_cil_kind;
+typedef struct xxdebug_cil_value {
+    uint64_t bits;
+    xxdebug_cil_kind kind;
+} xxdebug_cil_value;
+
+/* The callback receives borrowed function names, returning zero to stop
+ * enumeration. NOT_FOUND indicates no constructor, even if exports exist.
+ * For a standalone ELF library, --export=NAME as the first argument selects
+ * a function after initialization and is stripped from the guest argv. */
+typedef int (*xxdebug_elf_function_fn)(void *context, const char *name, uint64_t address);
+XXDEBUG_API xxdebug_status xxdebug_probe_elf_functions(const char *path, xxdebug_format format, uint64_t *entry,
+                                                       xxdebug_elf_function_fn visit, void *context);
+
+/* Validate a primary ELF shared object without executing guest code.
+ * The first initializer retains the Thumb tag. NOT_FOUND means no initializer. */
+XXDEBUG_API xxdebug_status xxdebug_probe_elf_initializer(const char *path, xxdebug_format format, uint64_t *entry);
+
+XXDEBUG_API xxdebug_status xxdebug_probe_cil(const char *path, unsigned *pointer_size);
+XXDEBUG_API uint64_t xxdebug_cil_range_end(xxdebug *debugger, uint64_t address, int code);
+XXDEBUG_API xxdebug_status xxdebug_get_cil_frame(xxdebug *debugger, size_t depth, xxdebug_cil_frame *frame);
+XXDEBUG_API xxdebug_status xxdebug_read_cil_value(xxdebug *debugger, size_t depth, xxdebug_cil_slot slot, size_t index, xxdebug_cil_value *value);
+XXDEBUG_API xxdebug_status xxdebug_write_cil_value(xxdebug *debugger, xxdebug_cil_slot slot, size_t index, xxdebug_cil_value value);
+
+/* Dalvik addresses are byte offsets in the mapped DEX members. The virtual
+ * stack contains one little-endian instruction address per live frame,
+ * current first. Read a window of vN words starting at first, clipped to
+ * register_count. Pass NULL and zero capacity to query frame metadata. */
+typedef struct xxdebug_dex_frame {
+    uint32_t pc, sp, method_base, code_size, image_base, image_size;
+    uint16_t register_count, stack_words;
+} xxdebug_dex_frame;
+
+/* Validate a Dalvik container and locate its default entry without running
+ * any guest code. NOT_FOUND indicates that an explicit selector is needed. */
+XXDEBUG_API xxdebug_status xxdebug_probe_dex(const char *path, xxdebug_format format);
+/* Exclusive boundary for an instruction stream or a readable image/stack.
+ * Returns zero when the address has no known Dalvik range. */
+XXDEBUG_API uint64_t xxdebug_dex_range_end(xxdebug *debugger, uint64_t address, int code);
+XXDEBUG_API xxdebug_status xxdebug_get_dex_frame(xxdebug *debugger, size_t depth, xxdebug_dex_frame *frame, size_t first,
+                                                uint32_t *words, size_t capacity);
+XXDEBUG_API xxdebug_status xxdebug_set_dex_register(xxdebug *debugger, size_t index, uint32_t word);
+
+XXDEBUG_API xxdebug_status xxdebug_get_m680x_regs(xxdebug *debugger, uint64_t tid, xxdebug_m680x_regs *regs);
+XXDEBUG_API xxdebug_status xxdebug_set_m680x_regs(xxdebug *debugger, uint64_t tid, const xxdebug_m680x_regs *regs);
 XXDEBUG_API xxdebug_status xxdebug_get_mode(xxdebug *debugger, uint64_t tid, xxdebug_mode *mode);
 
 /* Breakpoints. Callable while the target is stopped; x86 native/emulator
@@ -803,7 +962,8 @@ XXDEBUG_API xxdebug_status xxdebug_set_x86_disassembly(xxdebug *debugger, xxdebu
 
 /* Disassemble one instruction (x86 Intel/AT&T or ARM canonical syntax, including
  * ARM64e pointer authentication). mode 0 uses the current thread's mode.
- * Returns the instruction length in *length. */
+ * Returns the instruction length in *length. For IA-64 this is the distance
+ * to the next logical slot address. The physical bundle is always 16 bytes. */
 XXDEBUG_API xxdebug_status xxdebug_disassemble(xxdebug *debugger, uint64_t address, xxdebug_mode mode, char *text, size_t text_size, uint32_t *length);
 
 /*

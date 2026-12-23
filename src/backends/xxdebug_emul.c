@@ -12,6 +12,13 @@
 #include "../xxdebug_internal.h"
 
 #include <xxemul/xxemul.h>
+#ifdef XXDEBUG_HAVE_CPM
+#include <xxemul/xxemul_cpm.h>
+#include <cdisasm/cdisasm.h>
+#endif
+#if XXEMUL_ENABLE_M680X
+#include <cdisasm/cdisasm_m680x.h>
+#endif
 #include <xxemul/xxemul_elf.h>
 
 #include <stdio.h>
@@ -37,7 +44,16 @@ typedef struct emul_bp {
 } emul_bp;
 
 typedef struct emul_state {
+#if XXEMUL_ENABLE_DOTNET
+    struct cil_view *cil;
+#endif
+#if XXEMUL_ENABLE_DEX
+    struct dex_view *dex;
+#endif
     xxdebug *owner;
+#ifdef XXDEBUG_HAVE_CPM
+    xxemul_cpm *cpm; /* Owns emu until unload. */
+#endif
     xxemul *emu;
     xxdebug_format format;
     xxdebug_mode mode;
@@ -121,17 +137,19 @@ static int ends_with_ci(const char *text, const char *suffix)
 static xxdebug_format detect_format(const char *path)
 {
     uint8_t header[0x40];
-    uint8_t pe[0x40];
+    uint8_t pe[0x108];
     size_t got;
     FILE *file = fopen(path, "rb");
     xxdebug_format format = XXDEBUG_FORMAT_AUTO;
 
     if (file == NULL) return XXDEBUG_FORMAT_AUTO;
     got = fread(header, 1, sizeof(header), file);
-    if (got >= 20 && header[0] == 0x7f && header[1] == 'E' && header[2] == 'L' && header[3] == 'F') {
+    if (got >= 8 && !memcmp(header, "dex\n", 4)) format = XXDEBUG_FORMAT_DEX;
+    else if (got >= 4 && !memcmp(header, "PK\003\004", 4)) format = XXDEBUG_FORMAT_APK;
+    else if (got >= 20 && header[0] == 0x7f && header[1] == 'E' && header[2] == 'L' && header[3] == 'F') {
         uint32_t machine = header[5] == 2 ? (uint32_t)((header[18] << 8) | header[19]) : rd16(header + 18);
-        if (header[4] == 1 && (machine == 3u || machine == 40u || machine == 8u)) format = XXDEBUG_FORMAT_ELF32;
-        else if (header[4] == 2 && (machine == 62u || machine == 183u || machine == 8u)) format = XXDEBUG_FORMAT_ELF64;
+        if (header[4] == 1 && (machine == 3u || machine == 40u || machine == 20u || machine == 23u || machine == 8u)) format = XXDEBUG_FORMAT_ELF32;
+        else if (header[4] == 2 && (machine == 62u || machine == 183u || machine == 21u || machine == 8u)) format = XXDEBUG_FORMAT_ELF64;
     } else if (got >= 2 && !memcmp(header, "LX", 2)) {
         format = XXDEBUG_FORMAT_OS2_LX;
     } else if (got >= 2 && ((header[0] == 'M' && header[1] == 'Z') || (header[0] == 'Z' && header[1] == 'M'))) {
@@ -142,14 +160,20 @@ static xxdebug_format detect_format(const char *path)
             if (count >= 2 && !memcmp(pe, "LX", 2)) format = XXDEBUG_FORMAT_OS2_LX;
             else if (count >= 2 && !memcmp(pe, "NE", 2)) {
                 /* The Borland DOS extender starts in the MZ stub, as does LE. */
-                format = count == sizeof(pe) && pe[0x36] == 5 ? XXDEBUG_FORMAT_MZ : XXDEBUG_FORMAT_WINDOWS_NE;
+                format = count >= 0x40 && pe[0x36] == 5 ? XXDEBUG_FORMAT_MZ : XXDEBUG_FORMAT_WINDOWS_NE;
             }
             else if (count >= 4 && !memcmp(pe, "PE\0\0", 4) && count < 26) format = XXDEBUG_FORMAT_AUTO;
             else if (count >= 26 && !memcmp(pe, "PE\0\0", 4)) {
                 uint32_t machine = rd16(pe + 4);
                 uint32_t magic = rd16(pe + 24);
-                if ((machine == 0x14cu || machine == 0x1c0u || machine == 0x1c2u || machine == 0x1c4u) && magic == 0x10bu) format = XXDEBUG_FORMAT_PE32;
-                else if ((machine == 0x8664u || machine == 0xaa64u) && magic == 0x20bu) format = XXDEBUG_FORMAT_PE64;
+                size_t directory = magic == 0x10bu ? 96u : 112u;
+                /* PE data directory 14 is the CLR runtime header. */
+                if ((magic == 0x10bu || magic == 0x20bu) && rd16(pe + 20) >= directory + 15u * 8u &&
+                    count >= 24u + directory + 15u * 8u && rd32(pe + 24u + directory - 4u) >= 15u &&
+                    rd32(pe + 24u + directory + 14u * 8u) && rd32(pe + 24u + directory + 14u * 8u + 4u) >= 72u)
+                    format = XXDEBUG_FORMAT_CIL;
+                else if ((machine == 0x14cu || machine == 0x1c0u || machine == 0x1c2u || machine == 0x1c4u) && magic == 0x10bu) format = XXDEBUG_FORMAT_PE32;
+                else if ((machine == 0x8664u || machine == 0xaa64u || machine == 0x200u) && magic == 0x20bu) format = XXDEBUG_FORMAT_PE64;
                 else format = XXDEBUG_FORMAT_AUTO;
             }
         }
@@ -163,6 +187,10 @@ static xxdebug_format detect_format(const char *path)
         format = XXDEBUG_FORMAT_MACHO64;
     } else if (got >= 4 && (rd32(header) & UINT32_C(0xffffff3f)) == UINT32_C(0xf3030000)) {
         format = XXDEBUG_FORMAT_AMIGA_HUNK;
+    } else if (got >= 2 && header[0] == 0x60 && header[1] == 0x1a && !ends_with_ci(path, ".com")) {
+        format = XXDEBUG_FORMAT_ATARI_PRG;
+    } else if (ends_with_ci(path, ".prg")) {
+        format = XXDEBUG_FORMAT_CBM_PRG;
     } else if (ends_with_ci(path, ".com")) {
         format = XXDEBUG_FORMAT_COM;
     }
@@ -175,6 +203,10 @@ static xxemul_image_format to_emul_format(xxdebug_format format)
     switch (format) {
         case XXDEBUG_FORMAT_COM: return XXEMUL_IMAGE_COM;
         case XXDEBUG_FORMAT_MZ: return XXEMUL_IMAGE_MZ;
+        case XXDEBUG_FORMAT_S19_6800: return XXEMUL_IMAGE_S19_6800;
+        case XXDEBUG_FORMAT_S19_6809: return XXEMUL_IMAGE_S19_6809;
+        case XXDEBUG_FORMAT_CBM_PRG: return XXEMUL_IMAGE_CBM_PRG;
+        case XXDEBUG_FORMAT_ATARI_PRG: return XXEMUL_IMAGE_ATARI_PRG;
         case XXDEBUG_FORMAT_DOS_EXE: return XXEMUL_IMAGE_DOS_EXE;
         case XXDEBUG_FORMAT_PE32: return XXEMUL_IMAGE_PE32;
         case XXDEBUG_FORMAT_PE64: return XXEMUL_IMAGE_PE64;
@@ -197,7 +229,21 @@ static xxdebug_mode emul_mode(const xxemul *emu)
         case XXEMUL_MODE_X86_64: return XXDEBUG_MODE_X86_64;
         case XXEMUL_MODE_ARM_A32: return XXDEBUG_MODE_ARM_A32;
         case XXEMUL_MODE_ARM_T32: return XXDEBUG_MODE_ARM_T32;
-        case XXEMUL_MODE_ARM_A64: return XXDEBUG_MODE_ARM64;
+        case XXEMUL_MODE_ARM_A64:
+            return (xxemul_get_macho_cpu_subtype(emu) & UINT32_C(0xffffff)) == 2 ? XXDEBUG_MODE_ARM64E : XXDEBUG_MODE_ARM64;
+#ifdef XXDEBUG_HAVE_CPM
+        case XXEMUL_MODE_Z80_16: return xxemul_get_cpu(emu) == CDISASM_Z80_CPU_8080 ? XXDEBUG_MODE_8080 : XXDEBUG_MODE_Z80;
+#endif
+#if XXEMUL_ENABLE_M680X
+        case XXEMUL_MODE_M680X_16: return xxemul_get_cpu(emu) == CDISASM_M680X_CPU_6809 ? XXDEBUG_MODE_MC6809 : XXDEBUG_MODE_MC6800;
+#endif
+        case XXEMUL_MODE_MOS65XX_16: return XXDEBUG_MODE_MOS6502;
+        case XXEMUL_MODE_SPU_32: return XXDEBUG_MODE_SPU;
+        case XXEMUL_MODE_IA64: return XXDEBUG_MODE_IA64;
+        case XXEMUL_MODE_PPC32_BE: return XXDEBUG_MODE_PPC32_BE;
+        case XXEMUL_MODE_PPC32_LE: return XXDEBUG_MODE_PPC32_LE;
+        case XXEMUL_MODE_PPC64_BE: return XXDEBUG_MODE_PPC64_BE;
+        case XXEMUL_MODE_PPC64_LE: return XXDEBUG_MODE_PPC64_LE;
         case XXEMUL_MODE_M68K_68000: return XXDEBUG_MODE_M68K;
         case XXEMUL_MODE_MIPS32: return XXDEBUG_MODE_MIPS32;
         case XXEMUL_MODE_MIPS32_BE: return XXDEBUG_MODE_MIPS32_BE;
@@ -224,6 +270,24 @@ static xxdebug_status from_emul_status(xxemul_status status)
 /* ------------------------------------------------------------------------ */
 /*  Emulator hooks                                                          */
 /* ------------------------------------------------------------------------ */
+
+xxdebug_status xxdebug_emul_probe_elf_initializer(const char *path, xxdebug_format format, uint64_t *entry, xxdebug_elf_function_fn visit, void *context)
+{
+    xxemul_status status;
+    xxemul *image = xxemul_create_image_file_at(to_emul_format(format), path, 0, &status);
+    if (!image) return from_emul_status(status);
+    status = xxemul_elf_primary_get_entry(image, entry);
+    if (visit && status == XXEMUL_STATUS_OK) {
+        size_t cursor = 0;
+        uint64_t address;
+        const char *name;
+        while ((name = xxemul_elf_primary_next_function(image, &cursor, &address)) != NULL)
+            if (!visit(context, name, address)) break;
+    }
+    xxemul_destroy(image);
+    if (status != XXEMUL_STATUS_OK) return from_emul_status(status);
+    return *entry ? XXDEBUG_OK : XXDEBUG_E_NOT_FOUND;
+}
 
 static void emul_output(void *context, int stream, const void *bytes, size_t size)
 {
@@ -284,6 +348,14 @@ static void emul_install_hooks(emul_state *st)
 /*  Backend entry points                                                    */
 /* ------------------------------------------------------------------------ */
 
+static int emul_managed(const emul_state *st)
+{
+    return st->mode == XXDEBUG_MODE_DALVIK || st->mode == XXDEBUG_MODE_CIL32 || st->mode == XXDEBUG_MODE_CIL64;
+}
+
+#include "xxdebug_cil.inc"
+#include "xxdebug_dex.inc"
+
 static xxdebug_status emul_open(void **state, xxdebug *owner)
 {
     emul_state *st = (emul_state *)calloc(1, sizeof(*st));
@@ -296,6 +368,21 @@ static xxdebug_status emul_open(void **state, xxdebug *owner)
 
 static void emul_unload(emul_state *st)
 {
+#if XXEMUL_ENABLE_DOTNET
+    cil_close(st->cil);
+    st->cil = NULL;
+#endif
+#if XXEMUL_ENABLE_DEX
+    dex_close(st->dex);
+    st->dex = NULL;
+#endif
+#ifdef XXDEBUG_HAVE_CPM
+    if (st->cpm) {
+        xxemul_cpm_destroy(st->cpm);
+        st->cpm = NULL;
+        st->emu = NULL;
+    }
+#endif
     if (st->emu != NULL) xxemul_destroy(st->emu);
     st->emu = NULL;
     free(st->path);
@@ -303,6 +390,7 @@ static void emul_unload(emul_state *st)
     st->path = NULL;
     st->working_directory = NULL;
     st->phase = EMUL_IDLE;
+    st->mode = XXDEBUG_MODE_UNKNOWN;
     st->image_entry = 0u;
 }
 
@@ -317,6 +405,20 @@ static void emul_close(void *state)
     free(st);
 }
 
+static void emul_ready(emul_state *st, const xxdebug_launch_options *opts, xxdebug_format format)
+{
+    st->format = format;
+    st->capture_output = (opts->flags & XXDEBUG_LAUNCH_CAPTURE_OUTPUT) != 0;
+    st->slice = opts->instruction_slice != 0 ? opts->instruction_slice : EMUL_DEFAULT_SLICE;
+    st->exit_code = 0;
+    st->skip_bp_address_valid = 0;
+    st->fault_pending = 0;
+    st->break_requested = 0;
+    st->out_size = 0;
+    st->pending_valid = 0;
+    st->phase = EMUL_CREATED;
+}
+
 static xxdebug_status emul_launch(void *state, const xxdebug_launch_options *opts)
 {
     emul_state *st = (emul_state *)state;
@@ -325,14 +427,47 @@ static xxdebug_status emul_launch(void *state, const xxdebug_launch_options *opt
     const char *const *argv = opts->argv;
     int argc = opts->argc;
     const char *self_argv[1];
-    uint64_t mapped_entry = 0u;
+    uint64_t mapped_entry = 0u, selected_export = 0;
+    const char *guest_argv[129]; /* Same 128-string bound as ELF process startup. */
 
     if (st->phase != EMUL_IDLE && st->phase != EMUL_DONE) return XXDEBUG_E_STATE;
     emul_unload(st);
     if (format == XXDEBUG_FORMAT_AUTO) format = detect_format(opts->path);
     if (format == XXDEBUG_FORMAT_AUTO) return XXDEBUG_E_BAD_IMAGE;
     if ((st->native_dll_count || st->default_actctx) && format != XXDEBUG_FORMAT_PE32 && format != XXDEBUG_FORMAT_PE64) return XXDEBUG_E_UNSUPPORTED;
-    st->emu = xxemul_create_image_file_at(to_emul_format(format), opts->path, opts->image_base, &es);
+    if (format == XXDEBUG_FORMAT_DEX || format == XXDEBUG_FORMAT_APK || format == XXDEBUG_FORMAT_CIL) {
+        xxdebug_status status = XXDEBUG_E_UNSUPPORTED;
+#if XXEMUL_ENABLE_DOTNET
+        if (format == XXDEBUG_FORMAT_CIL) status = cil_open(st, opts);
+#endif
+#if XXEMUL_ENABLE_DEX
+        if (format != XXDEBUG_FORMAT_CIL) status = dex_open(st, opts, format, 0);
+#endif
+        if (status == XXDEBUG_OK && !(st->path = xxdebug_strdup(opts->path))) status = XXDEBUG_E_OUT_OF_MEMORY;
+        if (status != XXDEBUG_OK) emul_unload(st);
+        else emul_ready(st, opts, format);
+        return status;
+    }
+    if (format == XXDEBUG_FORMAT_CPM_Z80 || format == XXDEBUG_FORMAT_CPM_8080) {
+#ifdef XXDEBUG_HAVE_CPM
+        xxemul_cpm_config config = {0};
+        if (opts->image_base) return XXDEBUG_E_UNSUPPORTED;
+        config.cpu = format == XXDEBUG_FORMAT_CPM_Z80 ? XXEMUL_CPM_CPU_Z80 : XXEMUL_CPM_CPU_8080;
+        config.program_path = opts->path;
+        config.working_directory = opts->working_directory;
+        if (argc > 1 && argv) {
+            config.argument_count = (size_t)(argc - 1);
+            config.arguments = argv + 1;
+        }
+        st->cpm = xxemul_cpm_create(&config, emul_output, st, NULL, 0);
+        if (!st->cpm) return XXDEBUG_E_BAD_IMAGE;
+        st->emu = xxemul_cpm_get_cpu(st->cpm);
+#else
+        return XXDEBUG_E_UNSUPPORTED;
+#endif
+    } else {
+        st->emu = xxemul_create_image_file_at(to_emul_format(format), opts->path, opts->image_base, &es);
+    }
     if (st->emu == NULL) return from_emul_status(es);
     if (st->native_dll_count) {
         const char *selected[XXEMUL_WINDOWS_NATIVE_DLL_MAX_NAMES];
@@ -356,6 +491,22 @@ static xxdebug_status emul_launch(void *state, const xxdebug_launch_options *opt
         argv = self_argv;
         argc = 1;
     }
+    if ((format == XXDEBUG_FORMAT_ELF32 || format == XXDEBUG_FORMAT_ELF64) && argc > 1 && argv[1] &&
+        !strncmp(argv[1], "--export=", 9) && xxemul_elf_primary_get_info(st->emu)) {
+        if (argc > 129 || !argv[1][9]) {
+            emul_unload(st);
+            return XXDEBUG_E_INVALID_ARGUMENT;
+        }
+        es = xxemul_elf_primary_select_function(st->emu, argv[1] + 9, &selected_export);
+        if (es != XXEMUL_STATUS_OK) {
+            emul_unload(st);
+            return es == XXEMUL_STATUS_ADDRESS_FAULT ? XXDEBUG_E_NOT_FOUND : from_emul_status(es);
+        }
+        guest_argv[0] = argv[0];
+        for (int i = 2; i < argc; ++i) guest_argv[i - 1] = argv[i];
+        guest_argv[--argc] = NULL;
+        argv = guest_argv;
+    }
     st->path = xxdebug_strdup(opts->path);
     st->working_directory = xxdebug_strdup(opts->working_directory != NULL ? opts->working_directory : ".");
     if (st->path == NULL || st->working_directory == NULL) {
@@ -367,7 +518,8 @@ static xxdebug_status emul_launch(void *state, const xxdebug_launch_options *opt
     if ((format == XXDEBUG_FORMAT_PE32 || format == XXDEBUG_FORMAT_PE64) && !entryless_pe_dll(st->emu)) (void)xxemul_get_current_address(st->emu, &mapped_entry);
     /* DOS_EXE selects the loader rules. The running process uses the MZ ABI. */
     if (format == XXDEBUG_FORMAT_DOS_EXE) format = XXDEBUG_FORMAT_MZ;
-    es = xxemul_start_process(st->emu, to_emul_format(format), st->path, st->working_directory, argc, argv);
+    if (format != XXDEBUG_FORMAT_CPM_Z80 && format != XXDEBUG_FORMAT_CPM_8080)
+        es = xxemul_start_process(st->emu, to_emul_format(format), st->path, st->working_directory, argc, argv);
     if (es != XXEMUL_STATUS_OK) {
         emul_unload(st);
         return from_emul_status(es);
@@ -377,22 +529,14 @@ static xxdebug_status emul_launch(void *state, const xxdebug_launch_options *opt
     if (format == XXDEBUG_FORMAT_ELF32 || format == XXDEBUG_FORMAT_ELF64) {
         uint64_t initializer = 0;
         if (xxemul_elf_primary_get_entry(st->emu, &initializer) == XXEMUL_STATUS_OK) {
+            if (selected_export) initializer = selected_export;
             if (format == XXDEBUG_FORMAT_ELF32 && xxemul_get_arch(st->emu) == XXEMUL_ARCH_ARM) initializer &= ~UINT64_C(1);
             st->image_entry = initializer;
         }
     }
-    st->format = format;
     st->mode = emul_mode(st->emu);
-    st->capture_output = (opts->flags & XXDEBUG_LAUNCH_CAPTURE_OUTPUT) != 0;
-    st->slice = opts->instruction_slice != 0 ? opts->instruction_slice : EMUL_DEFAULT_SLICE;
-    st->exit_code = 0;
-    st->skip_bp_address_valid = 0;
-    st->fault_pending = 0;
-    st->break_requested = 0;
-    st->out_size = 0;
-    st->pending_valid = 0;
     emul_install_hooks(st);
-    st->phase = EMUL_CREATED;
+    emul_ready(st, opts, format);
     return XXDEBUG_OK;
 }
 
@@ -423,6 +567,12 @@ static const emul_bp *emul_exec_bp_at(emul_state *st, uint64_t address)
 static uint64_t emul_current(emul_state *st)
 {
     uint64_t address = 0;
+#if XXEMUL_ENABLE_DOTNET
+    if (st->cil) return cil_pc(st->cil);
+#endif
+#if XXEMUL_ENABLE_DEX
+    if (st->dex) return dex_pc(st->dex);
+#endif
     xxemul_get_current_address(st->emu, &address);
     return address;
 }
@@ -434,8 +584,23 @@ static void emul_module_event(emul_state *st, xxdebug_event *event, xxdebug_even
     event->pid = EMUL_PID;
     event->tid = EMUL_TID;
     event->address = emul_current(st);
-    event->u.module.base = xxemul_get_region_address(st->emu);
-    event->u.module.size = xxemul_get_region_size(st->emu);
+#if XXEMUL_ENABLE_DOTNET
+    if (st->cil) {
+        event->u.module.base = CIL_BASE;
+        event->u.module.size = st->cil->size;
+    } else
+#endif
+#if XXEMUL_ENABLE_DEX
+    if (st->dex) {
+        size_t last = st->dex->count - 1;
+        event->u.module.base = st->dex->base[0];
+        event->u.module.size = st->dex->base[last] - st->dex->base[0] + xxemul_dex_dex_info(st->dex->program, last)->file_size;
+    } else
+#endif
+    {
+        event->u.module.base = xxemul_get_region_address(st->emu);
+        event->u.module.size = xxemul_get_region_size(st->emu);
+    }
     event->u.module.entry = st->image_entry;
     event->u.module.mode = st->mode;
     snprintf(st->module_path, sizeof(st->module_path), "%s", st->path != NULL ? st->path : "");
@@ -465,7 +630,7 @@ static void emul_exit_event(emul_state *st, xxdebug_event *event)
     event->kind = XXDEBUG_EVENT_PROCESS_EXITED;
     event->pid = EMUL_PID;
     event->tid = EMUL_TID;
-    event->address = st->emu != NULL ? emul_current(st) : 0;
+    event->address = (st->emu || emul_managed(st)) ? emul_current(st) : 0;
     event->u.exit.exit_code = st->exit_code;
 }
 
@@ -523,7 +688,42 @@ static int emul_step_once(emul_state *st, xxdebug_event *event)
 
     memset(&info, 0, sizeof(info));
     st->watch_hit = 0;
-    es = xxemul_step(st->emu, &info);
+#if XXEMUL_ENABLE_DOTNET
+    if (st->cil) {
+        es = xxemul_dotnet_debug_step(st->cil->session);
+        if (es == XXEMUL_STATUS_HALTED) {
+            st->exit_code = (int32_t)xxemul_dotnet_debug_result(st->cil->session)->value.bits;
+            emul_exit_event(st, event);
+            return 1;
+        }
+    } else
+#endif
+#if XXEMUL_ENABLE_DEX
+    if (st->dex) {
+        es = xxemul_dex_debug_step(st->dex->session);
+        if (es == XXEMUL_STATUS_HALTED) {
+            st->exit_code = (int32_t)xxemul_dex_debug_result(st->dex->session)->value;
+            emul_exit_event(st, event);
+            return 1;
+        }
+    } else
+#endif
+#ifdef XXDEBUG_HAVE_CPM
+    if (st->cpm) {
+        switch (xxemul_cpm_run(st->cpm, 1, NULL)) {
+            case XXEMUL_CPM_EXITED:
+                st->exit_code = xxemul_cpm_exit_code(st->cpm);
+                emul_exit_event(st, event);
+                return 1;
+            case XXEMUL_CPM_WAITING: es = XXEMUL_STATUS_INPUT_REQUIRED; break;
+            case XXEMUL_CPM_RUNNING: es = XXEMUL_STATUS_OK; break;
+            default: es = XXEMUL_STATUS_UNSUPPORTED_INSTRUCTION; break;
+        }
+    } else
+#endif
+    {
+        es = xxemul_step(st->emu, &info);
+    }
     switch (es) {
         case XXEMUL_STATUS_OK:
         case XXEMUL_STATUS_BREAKPOINT:
@@ -649,7 +849,7 @@ static xxdebug_status emul_resume(void *state, xxdebug_resume_mode mode, uint64_
         st->phase = EMUL_RUNNING;
         return XXDEBUG_OK;
     }
-    if (st->fault_pending && pass_exception) {
+    if (st->fault_pending && (pass_exception || emul_managed(st))) {
         /* Nobody handles emulator faults: the process dies. */
         st->fault_pending = 0;
         st->exit_code = -1;
@@ -657,7 +857,7 @@ static xxdebug_status emul_resume(void *state, xxdebug_resume_mode mode, uint64_
         return XXDEBUG_OK;
     }
     st->fault_pending = 0;
-    if (xxemul_is_halted(st->emu)) {
+    if (st->emu && xxemul_is_halted(st->emu)) {
         st->exit_code = xxemul_process_exit_code(st->emu);
         st->phase = EMUL_EXITING;
         return XXDEBUG_OK;
@@ -684,6 +884,18 @@ static xxdebug_status emul_read_memory(void *state, uint64_t address, void *buff
     size_t i;
 
     *done = 0;
+#if XXEMUL_ENABLE_DOTNET
+    if (st->cil) {
+        *done = cil_read(st->cil, address, buffer, size);
+        return *done || !size ? XXDEBUG_OK : XXDEBUG_E_ACCESS;
+    }
+#endif
+#if XXEMUL_ENABLE_DEX
+    if (st->dex) {
+        *done = dex_read(st->dex, address, buffer, size);
+        return *done || !size ? XXDEBUG_OK : XXDEBUG_E_ACCESS;
+    }
+#endif
     if (st->emu == NULL) return XXDEBUG_E_STATE;
     if (size == 0) return XXDEBUG_OK;
     if (xxemul_read_memory(st->emu, address, buffer, size) == XXEMUL_STATUS_OK) {
@@ -704,6 +916,7 @@ static xxdebug_status emul_write_memory(void *state, uint64_t address, const voi
     size_t i;
 
     *done = 0;
+    if (emul_managed(st)) return XXDEBUG_E_ACCESS;
     if (st->emu == NULL) return XXDEBUG_E_STATE;
     if (size == 0) return XXDEBUG_OK;
     if (xxemul_write_memory(st->emu, address, buffer, size) == XXEMUL_STATUS_OK) {
@@ -717,12 +930,26 @@ static xxdebug_status emul_write_memory(void *state, uint64_t address, const voi
     return i == 0 ? XXDEBUG_E_ACCESS : XXDEBUG_OK;
 }
 
+uint64_t xxdebug_emul_range_end(void *state, uint64_t address, int code)
+{
+    emul_state *st = (emul_state *)state;
+    if (!st) return 0;
+    if (st->mode == XXDEBUG_MODE_DALVIK) return xxdebug_emul_dex_range_end(state, address, code);
+    if (st->mode == XXDEBUG_MODE_CIL32 || st->mode == XXDEBUG_MODE_CIL64) return xxdebug_emul_cil_range_end(state, address, code);
+    /* Darwin's initial stack ends at the top of its nonzero-based arena.
+     * Other targets may have mappings beyond their primary image. */
+    if (!st->emu || st->format != XXDEBUG_FORMAT_MACHO64) return 0;
+    uint64_t base = xxemul_get_region_address(st->emu);
+    uint64_t size = xxemul_get_region_size(st->emu);
+    return size <= UINT64_MAX - base && address >= base && address - base < size ? base + size : 0;
+}
+
 uint64_t xxdebug_emul_flat_memory_size(void *state)
 {
     emul_state *st = (emul_state *)state;
     /* Other loaders may map stacks, libraries or runtime data outside the
      * primary image. Only report an upper bound for a single flat map. */
-    if (!st || !st->emu || st->format != XXDEBUG_FORMAT_AMIGA_HUNK || xxemul_get_region_address(st->emu)) return 0;
+    if (!st || !st->emu || (st->format != XXDEBUG_FORMAT_AMIGA_HUNK && st->format != XXDEBUG_FORMAT_ATARI_PRG) || xxemul_get_region_address(st->emu)) return 0;
     return xxemul_get_region_size(st->emu);
 }
 
@@ -786,7 +1013,7 @@ static xxdebug_status emul_set_regs(void *state, uint64_t tid, const xxdebug_x86
     } else if (st->mode == XXDEBUG_MODE_X86_16) {
         for (i = 0; i < XXDEBUG_X86_SEG_COUNT; ++i) x86.segment[i] = regs->seg[i];
     }
-    if (xxemul_is_halted(st->emu)) return XXDEBUG_E_STATE;
+    if (st->emu && xxemul_is_halted(st->emu)) return XXDEBUG_E_STATE;
     if (xxemul_set_x86_state(st->emu, &x86) != XXEMUL_STATUS_OK) return XXDEBUG_E_UNSUPPORTED;
     return XXDEBUG_OK;
 }
@@ -795,7 +1022,7 @@ static xxdebug_status emul_list_threads(void *state, uint64_t *tids, size_t capa
 {
     emul_state *st = (emul_state *)state;
 
-    if (st->emu == NULL) return XXDEBUG_E_STATE;
+    if (!st->emu && !emul_managed(st)) return XXDEBUG_E_STATE;
     if (tids != NULL && capacity > 0) tids[0] = EMUL_TID;
     *count = 1;
     return XXDEBUG_OK;
@@ -804,9 +1031,9 @@ static xxdebug_status emul_list_threads(void *state, uint64_t *tids, size_t capa
 static xxdebug_status emul_get_mode(void *state, uint64_t tid, xxdebug_mode *mode)
 {
     emul_state *st = (emul_state *)state;
-    if (st->emu == NULL) return XXDEBUG_E_STATE;
+    if (!st->emu && !emul_managed(st)) return XXDEBUG_E_STATE;
     if (tid != EMUL_TID && tid != 0) return XXDEBUG_E_NOT_FOUND;
-    *mode = emul_mode(st->emu);
+    *mode = st->emu ? emul_mode(st->emu) : st->mode;
     return *mode == XXDEBUG_MODE_UNKNOWN ? XXDEBUG_E_UNSUPPORTED : XXDEBUG_OK;
 }
 
@@ -840,7 +1067,7 @@ static xxdebug_status emul_set_arm32_regs(void *state, uint64_t tid, const xxdeb
     if (mode != XXDEBUG_MODE_ARM_A32 && mode != XXDEBUG_MODE_ARM_T32) return XXDEBUG_E_UNSUPPORTED;
     if (regs->mode != mode || ((regs->cpsr & 0x20u) != 0u) != (mode == XXDEBUG_MODE_ARM_T32) || (regs->r[15] & (mode == XXDEBUG_MODE_ARM_T32 ? 1u : 3u)) != 0u)
         return XXDEBUG_E_INVALID_ARGUMENT;
-    if (xxemul_is_halted(st->emu)) return XXDEBUG_E_STATE;
+    if (st->emu && xxemul_is_halted(st->emu)) return XXDEBUG_E_STATE;
     if (xxemul_get_arm_state(st->emu, &arm) != XXEMUL_STATUS_OK) return XXDEBUG_E_UNSUPPORTED;
     for (i = 0; i < 16; ++i) arm.gpr[i] = regs->r[i];
     arm.sp = regs->r[13];
@@ -856,7 +1083,7 @@ static xxdebug_status emul_get_arm64_regs(void *state, uint64_t tid, xxdebug_arm
     xxdebug_mode mode;
     xxdebug_status status = emul_get_mode(state, tid, &mode);
     if (status != XXDEBUG_OK) return status;
-    if (mode != XXDEBUG_MODE_ARM64) return XXDEBUG_E_UNSUPPORTED;
+    if (mode != XXDEBUG_MODE_ARM64 && mode != XXDEBUG_MODE_ARM64E) return XXDEBUG_E_UNSUPPORTED;
     if (xxemul_get_arm_state(st->emu, &arm) != XXEMUL_STATUS_OK) return XXDEBUG_E_UNSUPPORTED;
     memset(regs, 0, sizeof(*regs));
     regs->mode = mode;
@@ -877,9 +1104,9 @@ static xxdebug_status emul_set_arm64_regs(void *state, uint64_t tid, const xxdeb
     xxdebug_mode mode;
     xxdebug_status status = emul_get_mode(state, tid, &mode);
     if (status != XXDEBUG_OK) return status;
-    if (mode != XXDEBUG_MODE_ARM64) return XXDEBUG_E_UNSUPPORTED;
+    if (mode != XXDEBUG_MODE_ARM64 && mode != XXDEBUG_MODE_ARM64E) return XXDEBUG_E_UNSUPPORTED;
     if (regs->mode != mode || (regs->pc & 3u) != 0u) return XXDEBUG_E_INVALID_ARGUMENT;
-    if (xxemul_is_halted(st->emu)) return XXDEBUG_E_STATE;
+    if (st->emu && xxemul_is_halted(st->emu)) return XXDEBUG_E_STATE;
     if (xxemul_get_arm_state(st->emu, &arm) != XXEMUL_STATUS_OK) return XXDEBUG_E_UNSUPPORTED;
     memcpy(arm.gpr, regs->x, sizeof(arm.gpr));
     memcpy(arm.v, regs->v, sizeof(arm.v));
@@ -918,12 +1145,264 @@ static xxdebug_status emul_set_mips_regs(void *state, uint64_t tid, const xxdebu
     if (status != XXDEBUG_OK) return status;
     if (mode != XXDEBUG_MODE_MIPS32 && mode != XXDEBUG_MODE_MIPS32_BE) return XXDEBUG_E_UNSUPPORTED;
     if (regs->mode != mode || (regs->pc & 3u)) return XXDEBUG_E_INVALID_ARGUMENT;
-    if (xxemul_is_halted(st->emu)) return XXDEBUG_E_STATE;
+    if (st->emu && xxemul_is_halted(st->emu)) return XXDEBUG_E_STATE;
     memcpy(mips.gpr, regs->gpr, sizeof(mips.gpr));
     mips.pc = regs->pc;
     mips.hi = regs->hi;
     mips.lo = regs->lo;
     return from_emul_status(xxemul_set_mips_state(st->emu, &mips));
+}
+
+static xxdebug_status emul_get_ia64_regs(void *state, uint64_t tid, xxdebug_ia64_regs *regs)
+{
+    emul_state *st = (emul_state *)state;
+    xxemul_ia64_state cpu;
+    xxdebug_mode mode;
+    xxdebug_status status = emul_get_mode(state, tid, &mode);
+    if (status != XXDEBUG_OK) return status;
+    if (mode != XXDEBUG_MODE_IA64 || xxemul_get_ia64_state(st->emu, &cpu) != XXEMUL_STATUS_OK) return XXDEBUG_E_UNSUPPORTED;
+    if (cpu.rse_sof > 96u || cpu.rse_base > 96u - cpu.rse_sof) return XXDEBUG_E_STATE;
+    memset(regs, 0, sizeof(*regs));
+    memcpy(regs->gr, cpu.gr, 32u * sizeof(uint64_t));
+    memcpy(regs->gr + 32, cpu.gr + 32 + cpu.rse_base, cpu.rse_sof * sizeof(uint64_t));
+    memcpy(regs->br, cpu.br, sizeof(cpu.br));
+    regs->ip = cpu.ip;
+    regs->predicates = cpu.predicates;
+    regs->pfs = cpu.pfs;
+    regs->sof = cpu.rse_sof;
+    regs->sol = cpu.rse_sol;
+    return XXDEBUG_OK;
+}
+
+static xxdebug_status ia64_check_ip(emul_state *st, uint64_t ip)
+{
+    uint32_t length;
+    if ((ip & 15u) > 2u) return XXDEBUG_E_INVALID_ARGUMENT;
+    /* Slot 2 may belong to a two-slot instruction starting at slot 1. */
+    if ((ip & 15u) == 2u) return xxdebug_disassemble(st->owner, ip, XXDEBUG_MODE_IA64, NULL, 0, &length);
+    return XXDEBUG_OK;
+}
+
+static xxdebug_status emul_set_ia64_regs(void *state, uint64_t tid, const xxdebug_ia64_regs *regs)
+{
+    emul_state *st = (emul_state *)state;
+    xxemul_ia64_state cpu;
+    xxdebug_mode mode;
+    xxdebug_status status = emul_get_mode(state, tid, &mode);
+    if (status != XXDEBUG_OK) return status;
+    if (mode != XXDEBUG_MODE_IA64 || xxemul_get_ia64_state(st->emu, &cpu) != XXEMUL_STATUS_OK) return XXDEBUG_E_UNSUPPORTED;
+    if (cpu.rse_sof > 96u || cpu.rse_base > 96u - cpu.rse_sof || regs->sof != cpu.rse_sof || regs->sol != cpu.rse_sol)
+        return XXDEBUG_E_INVALID_ARGUMENT;
+    for (unsigned i = 32u + regs->sof; i < 128u; ++i) if (regs->gr[i]) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (st->emu && xxemul_is_halted(st->emu)) return XXDEBUG_E_STATE;
+    if (regs->ip != cpu.ip && (status = ia64_check_ip(st, regs->ip)) != XXDEBUG_OK) return status;
+    memcpy(cpu.gr, regs->gr, 32u * sizeof(uint64_t));
+    memcpy(cpu.gr + 32 + cpu.rse_base, regs->gr + 32, regs->sof * sizeof(uint64_t));
+    memcpy(cpu.br, regs->br, sizeof(cpu.br));
+    cpu.ip = regs->ip;
+    cpu.predicates = regs->predicates;
+    cpu.pfs = regs->pfs;
+    return from_emul_status(xxemul_set_ia64_state(st->emu, &cpu));
+}
+
+static xxdebug_status emul_get_spu_regs(void *state, uint64_t tid, xxdebug_spu_regs *regs)
+{
+    emul_state *st = (emul_state *)state;
+    xxemul_spu_state cpu;
+    xxdebug_mode mode;
+    xxdebug_status status = emul_get_mode(state, tid, &mode);
+    if (status != XXDEBUG_OK) return status;
+    if (mode != XXDEBUG_MODE_SPU || xxemul_get_spu_state(st->emu, &cpu) != XXEMUL_STATUS_OK) return XXDEBUG_E_UNSUPPORTED;
+    memcpy(regs->gpr, cpu.gpr, sizeof(cpu.gpr));
+    regs->pc = cpu.pc;
+    regs->stop_code = cpu.stop_code;
+    return XXDEBUG_OK;
+}
+
+static xxdebug_status emul_set_spu_regs(void *state, uint64_t tid, const xxdebug_spu_regs *regs)
+{
+    emul_state *st = (emul_state *)state;
+    xxemul_spu_state cpu;
+    xxdebug_mode mode;
+    xxdebug_status status = emul_get_mode(state, tid, &mode);
+    if (status != XXDEBUG_OK) return status;
+    if (mode != XXDEBUG_MODE_SPU || xxemul_get_spu_state(st->emu, &cpu) != XXEMUL_STATUS_OK) return XXDEBUG_E_UNSUPPORTED;
+    if (regs->stop_code != cpu.stop_code) return XXDEBUG_E_INVALID_ARGUMENT;
+    memcpy(cpu.gpr, regs->gpr, sizeof(cpu.gpr));
+    cpu.pc = regs->pc;
+    return from_emul_status(xxemul_set_spu_state(st->emu, &cpu));
+}
+
+static xxdebug_status emul_get_mos6502_regs(void *state, uint64_t tid, xxdebug_mos6502_regs *regs)
+{
+    emul_state *st = (emul_state *)state;
+    xxemul_mos65xx_state cpu;
+    xxdebug_mode mode;
+    xxdebug_status status = emul_get_mode(state, tid, &mode);
+    if (status != XXDEBUG_OK) return status;
+    if (mode != XXDEBUG_MODE_MOS6502 || xxemul_get_mos65xx_state(st->emu, &cpu) != XXEMUL_STATUS_OK) return XXDEBUG_E_UNSUPPORTED;
+    regs->pc = (uint16_t)cpu.pc;
+    regs->a = (uint8_t)cpu.a;
+    regs->x = (uint8_t)cpu.x;
+    regs->y = (uint8_t)cpu.y;
+    regs->s = (uint8_t)cpu.sp;
+    regs->p = cpu.p;
+    return XXDEBUG_OK;
+}
+
+static xxdebug_status emul_set_mos6502_regs(void *state, uint64_t tid, const xxdebug_mos6502_regs *regs)
+{
+    emul_state *st = (emul_state *)state;
+    xxemul_mos65xx_state cpu;
+    xxdebug_mode mode;
+    xxdebug_status status = emul_get_mode(state, tid, &mode);
+    if (status != XXDEBUG_OK) return status;
+    if (mode != XXDEBUG_MODE_MOS6502 || xxemul_get_mos65xx_state(st->emu, &cpu) != XXEMUL_STATUS_OK) return XXDEBUG_E_UNSUPPORTED;
+    cpu.pc = regs->pc;
+    cpu.a = regs->a;
+    cpu.x = regs->x;
+    cpu.y = regs->y;
+    cpu.sp = 0x100u | regs->s;
+    cpu.p = regs->p;
+    return from_emul_status(xxemul_set_mos65xx_state(st->emu, &cpu));
+}
+
+static xxdebug_status emul_get_m680x_regs(void *state, uint64_t tid, xxdebug_m680x_regs *regs)
+{
+    emul_state *st = (emul_state *)state;
+    xxemul_m680x_state cpu;
+    xxdebug_mode mode;
+    xxdebug_status status = emul_get_mode(state, tid, &mode);
+    if (status != XXDEBUG_OK) return status;
+    if ((mode != XXDEBUG_MODE_MC6800 && mode != XXDEBUG_MODE_MC6809) ||
+        xxemul_get_m680x_state(st->emu, &cpu) != XXEMUL_STATUS_OK) return XXDEBUG_E_UNSUPPORTED;
+    regs->mode = mode;
+    regs->pc = cpu.pc;
+    regs->s = cpu.sp;
+    regs->a = cpu.a;
+    regs->b = cpu.b;
+    regs->cc = cpu.cc;
+    regs->x = cpu.x;
+    regs->y = cpu.y;
+    regs->u = cpu.u;
+    regs->dp = cpu.dp;
+    return XXDEBUG_OK;
+}
+
+static xxdebug_status emul_set_m680x_regs(void *state, uint64_t tid, const xxdebug_m680x_regs *regs)
+{
+    emul_state *st = (emul_state *)state;
+    xxemul_m680x_state cpu;
+    xxdebug_mode mode;
+    xxdebug_status status = emul_get_mode(state, tid, &mode);
+    if (status != XXDEBUG_OK) return status;
+    if ((mode != XXDEBUG_MODE_MC6800 && mode != XXDEBUG_MODE_MC6809) ||
+        xxemul_get_m680x_state(st->emu, &cpu) != XXEMUL_STATUS_OK) return XXDEBUG_E_UNSUPPORTED;
+    if (regs->mode != mode || (mode == XXDEBUG_MODE_MC6800 && (regs->y || regs->u || regs->dp || ((cpu.cc ^ regs->cc) & 0xc0u))))
+        return XXDEBUG_E_INVALID_ARGUMENT;
+    cpu.pc = regs->pc;
+    cpu.sp = regs->s;
+    cpu.a = regs->a;
+    cpu.b = regs->b;
+    cpu.cc = regs->cc;
+    cpu.x = regs->x;
+    cpu.y = regs->y;
+    cpu.u = regs->u;
+    cpu.dp = regs->dp;
+    return from_emul_status(xxemul_set_m680x_state(st->emu, &cpu));
+}
+
+static int ppc_mode(xxdebug_mode mode)
+{
+    return mode == XXDEBUG_MODE_PPC32_BE || mode == XXDEBUG_MODE_PPC32_LE || mode == XXDEBUG_MODE_PPC64_BE || mode == XXDEBUG_MODE_PPC64_LE;
+}
+
+static xxdebug_status emul_get_ppc_regs(void *state, uint64_t tid, xxdebug_ppc_regs *regs)
+{
+    emul_state *st = (emul_state *)state;
+    xxemul_ppc_state cpu;
+    xxdebug_mode mode;
+    xxdebug_status status = emul_get_mode(state, tid, &mode);
+    if (status != XXDEBUG_OK) return status;
+    if (!ppc_mode(mode) || xxemul_get_ppc_state(st->emu, &cpu) != XXEMUL_STATUS_OK) return XXDEBUG_E_UNSUPPORTED;
+    memset(regs, 0, sizeof(*regs));
+    regs->mode = mode;
+    memcpy(regs->gpr, cpu.gpr, sizeof(cpu.gpr));
+    regs->pc = cpu.pc;
+    regs->lr = cpu.lr;
+    regs->ctr = cpu.ctr;
+    regs->cr = cpu.cr;
+    regs->xer = cpu.xer;
+    return XXDEBUG_OK;
+}
+
+static xxdebug_status emul_set_ppc_regs(void *state, uint64_t tid, const xxdebug_ppc_regs *regs)
+{
+    emul_state *st = (emul_state *)state;
+    xxemul_ppc_state cpu = {0};
+    xxdebug_mode mode;
+    xxdebug_status status = emul_get_mode(state, tid, &mode);
+    if (status != XXDEBUG_OK) return status;
+    if (!ppc_mode(mode)) return XXDEBUG_E_UNSUPPORTED;
+    if (regs->mode != mode || (regs->pc & 3u)) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (mode == XXDEBUG_MODE_PPC32_BE || mode == XXDEBUG_MODE_PPC32_LE) {
+        if ((regs->pc | regs->lr | regs->ctr) > UINT32_MAX) return XXDEBUG_E_INVALID_ARGUMENT;
+        for (unsigned i = 0; i < 32; ++i) if (regs->gpr[i] > UINT32_MAX) return XXDEBUG_E_INVALID_ARGUMENT;
+    }
+    memcpy(cpu.gpr, regs->gpr, sizeof(cpu.gpr));
+    cpu.pc = regs->pc;
+    cpu.lr = regs->lr;
+    cpu.ctr = regs->ctr;
+    cpu.cr = regs->cr;
+    cpu.xer = regs->xer;
+    return from_emul_status(xxemul_set_ppc_state(st->emu, &cpu));
+}
+
+static xxdebug_status emul_get_z80_regs(void *state, uint64_t tid, xxdebug_z80_regs *regs)
+{
+    emul_state *st = (emul_state *)state;
+    xxemul_z80_state cpu;
+    xxdebug_mode mode;
+    xxdebug_status status = emul_get_mode(state, tid, &mode);
+    if (status != XXDEBUG_OK) return status;
+    if (mode != XXDEBUG_MODE_Z80 && mode != XXDEBUG_MODE_8080) return XXDEBUG_E_UNSUPPORTED;
+    if (xxemul_get_z80_state(st->emu, &cpu) != XXEMUL_STATUS_OK) return XXDEBUG_E_UNSUPPORTED;
+    memset(regs, 0, sizeof(*regs));
+    regs->mode = mode;
+    regs->pc = (uint16_t)cpu.pc;
+    regs->sp = (uint16_t)cpu.sp;
+    regs->bc = (uint16_t)cpu.bc;
+    regs->de = (uint16_t)cpu.de;
+    regs->hl = (uint16_t)cpu.hl;
+    if (mode == XXDEBUG_MODE_Z80) {
+        regs->ix = (uint16_t)cpu.ix;
+        regs->iy = (uint16_t)cpu.iy;
+    }
+    regs->a = cpu.a;
+    regs->f = cpu.f;
+    return XXDEBUG_OK;
+}
+
+static xxdebug_status emul_set_z80_regs(void *state, uint64_t tid, const xxdebug_z80_regs *regs)
+{
+    emul_state *st = (emul_state *)state;
+    xxemul_z80_state cpu;
+    xxdebug_mode mode;
+    xxdebug_status status = emul_get_mode(state, tid, &mode);
+    if (status != XXDEBUG_OK) return status;
+    if (mode != XXDEBUG_MODE_Z80 && mode != XXDEBUG_MODE_8080) return XXDEBUG_E_UNSUPPORTED;
+    if (regs->mode != mode || (mode == XXDEBUG_MODE_8080 && (regs->ix || regs->iy))) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (xxemul_get_z80_state(st->emu, &cpu) != XXEMUL_STATUS_OK) return XXDEBUG_E_UNSUPPORTED;
+    cpu.pc = regs->pc;
+    cpu.sp = regs->sp;
+    cpu.bc = regs->bc;
+    cpu.de = regs->de;
+    cpu.hl = regs->hl;
+    cpu.ix = regs->ix;
+    cpu.iy = regs->iy;
+    cpu.a = regs->a;
+    cpu.f = regs->f;
+    return from_emul_status(xxemul_set_z80_state(st->emu, &cpu));
 }
 
 static xxdebug_status emul_get_m68k_regs(void *state, uint64_t tid, xxdebug_m68k_regs *regs)
@@ -953,7 +1432,7 @@ static xxdebug_status emul_set_m68k_regs(void *state, uint64_t tid, const xxdebu
     xxdebug_status status = emul_get_mode(state, tid, &mode);
     if (status != XXDEBUG_OK) return status;
     if (mode != XXDEBUG_MODE_M68K) return XXDEBUG_E_UNSUPPORTED;
-    if (xxemul_is_halted(st->emu)) return XXDEBUG_E_STATE;
+    if (st->emu && xxemul_is_halted(st->emu)) return XXDEBUG_E_STATE;
     memcpy(cpu.d, regs->d, sizeof(cpu.d));
     memcpy(cpu.a, regs->a, sizeof(cpu.a));
     cpu.pc = regs->pc;
@@ -990,7 +1469,7 @@ static xxdebug_status emul_set_mips64_regs(void *state, uint64_t tid, const xxde
     if (status != XXDEBUG_OK) return status;
     if (mode != XXDEBUG_MODE_MIPS64 && mode != XXDEBUG_MODE_MIPS64_BE) return XXDEBUG_E_UNSUPPORTED;
     if (regs->mode != mode || (regs->pc & 3u)) return XXDEBUG_E_INVALID_ARGUMENT;
-    if (xxemul_is_halted(st->emu)) return XXDEBUG_E_STATE;
+    if (st->emu && xxemul_is_halted(st->emu)) return XXDEBUG_E_STATE;
     memcpy(mips.gpr, regs->gpr, sizeof(mips.gpr));
     mips.pc = regs->pc;
     mips.hi = regs->hi;
@@ -1002,6 +1481,31 @@ static xxdebug_status emul_set_breakpoint(void *state, const xxdebug_breakpoint 
 {
     emul_state *st = (emul_state *)state;
     size_t i;
+#if XXEMUL_ENABLE_DOTNET
+    if (st->cil) {
+        if (bp->type != XXDEBUG_BP_SOFTWARE && bp->type != XXDEBUG_BP_HIDDEN && bp->type != XXDEBUG_BP_HW_EXECUTE)
+            return XXDEBUG_E_UNSUPPORTED;
+        if (!cil_valid(st->cil, cil_at(st->cil, bp->address), bp->address)) return XXDEBUG_E_INVALID_ARGUMENT;
+    }
+#endif
+#if XXEMUL_ENABLE_DEX
+    if (st->dex) {
+        if (bp->type != XXDEBUG_BP_SOFTWARE && bp->type != XXDEBUG_BP_HIDDEN && bp->type != XXDEBUG_BP_HW_EXECUTE)
+            return XXDEBUG_E_UNSUPPORTED;
+        if (!dex_valid_stop(st->dex, bp->address)) return XXDEBUG_E_INVALID_ARGUMENT;
+    }
+#endif
+    if ((st->mode == XXDEBUG_MODE_MC6800 || st->mode == XXDEBUG_MODE_MC6809) && bp->address > UINT16_MAX)
+        return XXDEBUG_E_INVALID_ARGUMENT;
+    if (st->mode == XXDEBUG_MODE_MOS6502 && bp->address > UINT16_MAX) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (st->mode == XXDEBUG_MODE_SPU &&
+        (bp->type == XXDEBUG_BP_SOFTWARE || bp->type == XXDEBUG_BP_HW_EXECUTE || bp->type == XXDEBUG_BP_HIDDEN) &&
+        ((bp->address & 3u) || bp->address >= 0x40000u)) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (st->mode == XXDEBUG_MODE_IA64 &&
+        (bp->type == XXDEBUG_BP_SOFTWARE || bp->type == XXDEBUG_BP_HW_EXECUTE || bp->type == XXDEBUG_BP_HIDDEN)) {
+        xxdebug_status status = ia64_check_ip(st, bp->address);
+        if (status != XXDEBUG_OK) return status;
+    }
     emul_bp *slot;
 
     for (i = 0; i < st->bps.count; ++i) {
@@ -1040,6 +1544,13 @@ static xxdebug_status emul_send_input(void *state, const void *bytes, size_t siz
     size_t i;
 
     if (st->emu == NULL) return XXDEBUG_E_STATE;
+#ifdef XXDEBUG_HAVE_CPM
+    if (st->cpm) {
+        for (i = 0; i < size; ++i)
+            if (!xxemul_cpm_push_key(st->cpm, p[i] == '\n' ? '\r' : p[i])) return XXDEBUG_E_NO_RESOURCES;
+        return XXDEBUG_OK;
+    }
+#endif
     if (st->format != XXDEBUG_FORMAT_COM && st->format != XXDEBUG_FORMAT_MZ) return XXDEBUG_E_UNSUPPORTED;
     for (i = 0; i < size; ++i) {
         uint8_t ascii = p[i] == '\n' ? '\r' : p[i];
@@ -1051,12 +1562,48 @@ static xxdebug_status emul_send_input(void *state, const void *bytes, size_t siz
 static const char *emul_symbol_name(void *state, uint64_t address)
 {
     emul_state *st = (emul_state *)state;
+#if XXEMUL_ENABLE_DOTNET
+    if (st->cil) {
+        const cil_range *range = cil_at(st->cil, address);
+        return range ? xxemul_dotnet_method_info_at(st->cil->program, range->index)->selector : NULL;
+    }
+#endif
+#if XXEMUL_ENABLE_DEX
+    if (st->dex) {
+        const dex_range *range = dex_at(st->dex, address);
+        return range ? xxemul_dex_method_info_at(st->dex->program, range->index)->selector : NULL;
+    }
+#endif
     if (st->emu == NULL) return NULL;
     return xxemul_symbol_qualified_name(st->emu, address);
 }
 
 static const xxdebug_backend emul_backend = {XXDEBUG_BACKEND_ABI,
                                              "xxemul",
+#if XXEMUL_ENABLE_DOTNET
+                                             XXDEBUG_CAP_CIL |
+#endif
+#if XXEMUL_ENABLE_DEX
+                                             XXDEBUG_CAP_DALVIK |
+#endif
+#ifdef XXDEBUG_HAVE_CPM
+                                             XXDEBUG_CAP_CPM |
+#endif
+#if XXEMUL_ENABLE_M680X
+                                             XXDEBUG_CAP_S19 |
+#endif
+#if XXEMUL_ENABLE_MOS65XX
+                                             XXDEBUG_CAP_CBM_PRG |
+#endif
+#if XXEMUL_ENABLE_SPU && XXEMUL_ENABLE_ELF
+                                             XXDEBUG_CAP_SPU_ELF |
+#endif
+#if XXEMUL_ENABLE_IA64 && XXEMUL_ENABLE_WINDOWS
+                                             XXDEBUG_CAP_IA64_PE |
+#endif
+#if XXEMUL_ENABLE_PPC && XXEMUL_ENABLE_ELF
+                                             XXDEBUG_CAP_PPC_ELF |
+#endif
                                              XXDEBUG_CAP_OWN_BREAKPOINTS | XXDEBUG_CAP_BREAK_IN | XXDEBUG_CAP_INPUT | XXDEBUG_CAP_EMULATED |
                                                  XXDEBUG_CAP_HIDDEN_BREAKPOINTS | XXDEBUG_CAP_DATA_BREAKPOINTS | XXDEBUG_CAP_READ_BREAKPOINTS |
                                                  XXDEBUG_CAP_HIDDEN_DATA_BREAKPOINTS | XXDEBUG_CAP_HW_EXECUTE_BREAKPOINTS,
@@ -1088,7 +1635,19 @@ static const xxdebug_backend emul_backend = {XXDEBUG_BACKEND_ABI,
                                              emul_get_mips64_regs,
                                              emul_set_mips64_regs,
                                              emul_get_m68k_regs,
-                                             emul_set_m68k_regs};
+                                             emul_set_m68k_regs,
+                                             emul_get_z80_regs,
+                                             emul_set_z80_regs,
+                                             emul_get_ppc_regs,
+                                             emul_set_ppc_regs,
+                                             emul_get_ia64_regs,
+                                             emul_set_ia64_regs,
+                                             emul_get_spu_regs,
+                                             emul_set_spu_regs,
+                                             emul_get_mos6502_regs,
+                                             emul_set_mos6502_regs,
+                                             emul_get_m680x_regs,
+                                             emul_set_m680x_regs};
 
 const xxdebug_backend *xxdebug_backend_emul(void)
 {
