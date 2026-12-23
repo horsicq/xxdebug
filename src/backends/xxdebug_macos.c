@@ -1826,7 +1826,9 @@ static const xxdebug_backend mac_backend = {XXDEBUG_BACKEND_ABI,
                                             NULL,
                                             NULL,
                                             NULL,
-                                            NULL};
+                                            NULL,  /* MIPS64 set */
+                                            NULL,  /* MC68000 get */
+                                            NULL}; /* MC68000 set */
 
 const xxdebug_backend *xxdebug_backend_macos(void)
 {

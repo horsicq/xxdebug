@@ -2188,7 +2188,9 @@ static const xxdebug_backend lx_backend = {XXDEBUG_BACKEND_ABI,
                                            NULL,  /* MIPS get */
                                            NULL,  /* MIPS32 set */
                                            NULL,  /* MIPS64 get */
-                                           NULL}; /* MIPS64 set */
+                                           NULL,  /* MIPS64 set */
+                                           NULL,  /* MC68000 get */
+                                           NULL}; /* MC68000 set */
 
 const xxdebug_backend *xxdebug_backend_linux(void)
 {

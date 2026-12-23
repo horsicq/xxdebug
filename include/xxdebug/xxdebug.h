@@ -58,9 +58,9 @@ extern "C" {
 
 #define XXDEBUG_VERSION_MAJOR 0
 #define XXDEBUG_VERSION_MINOR 2
-/* ABI 6 adds independent MIPS64 register callbacks. ABI 5 added MIPS32,
+/* ABI 7 adds MC68000 register callbacks. ABI 6 added MIPS64, ABI 5 MIPS32,
  * ABI 4 ARM32, and ABI 3 the image-base override. Recompile backends/clients. */
-#define XXDEBUG_BACKEND_ABI 6u
+#define XXDEBUG_BACKEND_ABI 7u
 
 typedef struct xxdebug xxdebug;
 
@@ -99,6 +99,7 @@ typedef uint32_t xxdebug_mode;
 #define XXDEBUG_MODE_ARM_T32 UINT32_C(0x102)
 #define XXDEBUG_MODE_ARM64 UINT32_C(0x1040)
 #define XXDEBUG_MODE_ARM64E UINT32_C(0x2040)
+#define XXDEBUG_MODE_M68K UINT32_C(0x301)
 #define XXDEBUG_MODE_MIPS32 UINT32_C(0x201)
 #define XXDEBUG_MODE_MIPS32_BE UINT32_C(0x202)
 #define XXDEBUG_MODE_MIPS64 UINT32_C(0x203)
@@ -117,6 +118,9 @@ typedef uint32_t xxdebug_format;
 #define XXDEBUG_FORMAT_ELF64 UINT32_C(6)
 #define XXDEBUG_FORMAT_MACHO32 UINT32_C(7)
 #define XXDEBUG_FORMAT_MACHO64 UINT32_C(8)
+#define XXDEBUG_FORMAT_AMIGA_HUNK UINT32_C(9)
+#define XXDEBUG_FORMAT_OS2_LX UINT32_C(10)
+#define XXDEBUG_FORMAT_WINDOWS_NE UINT32_C(11)
 
 /* General-purpose register indices; x86 encoding order. */
 enum {
@@ -226,6 +230,12 @@ typedef struct xxdebug_mips64_regs {
     uint64_t gpr[32];
     uint64_t pc, hi, lo;
 } xxdebug_mips64_regs;
+
+/* MC68000 scalar state. A7 is the active stack pointer selected by SR.S. */
+typedef struct xxdebug_m68k_regs {
+    uint32_t d[8], a[8], pc, usp, ssp;
+    uint16_t sr;
+} xxdebug_m68k_regs;
 
 /* ------------------------------------------------------------------------ */
 /*  Breakpoints                                                             */
@@ -562,6 +572,9 @@ typedef struct xxdebug_backend {
     /* ABI 6 optional MIPS64 callbacks; the MIPS32 layout is unchanged. */
     xxdebug_status (*get_mips64_regs)(void *state, uint64_t tid, xxdebug_mips64_regs *regs);
     xxdebug_status (*set_mips64_regs)(void *state, uint64_t tid, const xxdebug_mips64_regs *regs);
+    /* ABI 7 optional MC68000 callbacks. */
+    xxdebug_status (*get_m68k_regs)(void *state, uint64_t tid, xxdebug_m68k_regs *regs);
+    xxdebug_status (*set_m68k_regs)(void *state, uint64_t tid, const xxdebug_m68k_regs *regs);
 } xxdebug_backend;
 
 /* Built-in engines. A backend that is not compiled for this host returns
@@ -683,6 +696,8 @@ XXDEBUG_API xxdebug_status xxdebug_get_mips_regs(xxdebug *debugger, uint64_t tid
 XXDEBUG_API xxdebug_status xxdebug_set_mips_regs(xxdebug *debugger, uint64_t tid, const xxdebug_mips_regs *regs);
 XXDEBUG_API xxdebug_status xxdebug_get_mips64_regs(xxdebug *debugger, uint64_t tid, xxdebug_mips64_regs *regs);
 XXDEBUG_API xxdebug_status xxdebug_set_mips64_regs(xxdebug *debugger, uint64_t tid, const xxdebug_mips64_regs *regs);
+XXDEBUG_API xxdebug_status xxdebug_get_m68k_regs(xxdebug *debugger, uint64_t tid, xxdebug_m68k_regs *regs);
+XXDEBUG_API xxdebug_status xxdebug_set_m68k_regs(xxdebug *debugger, uint64_t tid, const xxdebug_m68k_regs *regs);
 XXDEBUG_API xxdebug_status xxdebug_get_mode(xxdebug *debugger, uint64_t tid, xxdebug_mode *mode);
 
 /* Breakpoints. Callable while the target is stopped; x86 native/emulator
