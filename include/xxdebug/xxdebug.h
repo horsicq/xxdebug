@@ -110,6 +110,8 @@ typedef uint32_t xxdebug_mode;
 #define XXDEBUG_MODE_MOS6502 UINT32_C(0x801)
 #define XXDEBUG_MODE_SPU UINT32_C(0x701)
 #define XXDEBUG_MODE_IA64 UINT32_C(0x601)
+#define XXDEBUG_MODE_SPARC32 UINT32_C(0xc01)
+#define XXDEBUG_MODE_SPARC64 UINT32_C(0xc02)
 #define XXDEBUG_MODE_RISCV32 UINT32_C(0xb01)
 #define XXDEBUG_MODE_RISCV64 UINT32_C(0xb02)
 #define XXDEBUG_MODE_PPC32_BE UINT32_C(0x501)
@@ -279,6 +281,14 @@ typedef struct xxdebug_z80_regs {
     uint16_t pc, sp, bc, de, hl, ix, iy;
     uint8_t a, f;
 } xxdebug_z80_regs;
+
+/* Current register window in G, O, L, I order. O6 retains its ABI bias.
+ * sp is the effective memory address. npc includes pending delay slots. */
+typedef struct xxdebug_sparc_regs {
+    xxdebug_mode mode;
+    uint64_t pc, npc, sp, r[32], y, fsr;
+    uint32_t f[64], ccr;
+} xxdebug_sparc_regs;
 
 /* Integer registers are zero extended on RV32. Floating registers are raw bits. */
 typedef struct xxdebug_riscv_regs {
@@ -586,6 +596,7 @@ typedef uint32_t xxdebug_caps;
 #define XXDEBUG_CAP_CBM_PRG UINT32_C(0x40000)
 #define XXDEBUG_CAP_SPU_ELF UINT32_C(0x20000) /* Standalone SPU ELF32 */
 #define XXDEBUG_CAP_IA64_PE UINT32_C(0x10000) /* IA-64 PE32+ entry descriptors */
+#define XXDEBUG_CAP_SPARC_ELF UINT32_C(0x800000) /* Static big-endian SPARC ELF */
 #define XXDEBUG_CAP_RISCV_ELF UINT32_C(0x400000) /* Static RISC-V Linux ELF */
 #define XXDEBUG_CAP_PPC_ELF UINT32_C(0x8000) /* Static PowerPC Linux ELF */
 #define XXDEBUG_CAP_CPM UINT32_C(0x4000) /* CP/M COM on Z80 and Intel 8080 */
@@ -856,6 +867,7 @@ XXDEBUG_API xxdebug_status xxdebug_get_m68k_regs(xxdebug *debugger, uint64_t tid
 XXDEBUG_API xxdebug_status xxdebug_set_m68k_regs(xxdebug *debugger, uint64_t tid, const xxdebug_m68k_regs *regs);
 XXDEBUG_API xxdebug_status xxdebug_get_z80_regs(xxdebug *debugger, uint64_t tid, xxdebug_z80_regs *regs);
 XXDEBUG_API xxdebug_status xxdebug_set_z80_regs(xxdebug *debugger, uint64_t tid, const xxdebug_z80_regs *regs);
+XXDEBUG_API xxdebug_status xxdebug_get_sparc_regs(xxdebug *debugger, uint64_t tid, xxdebug_sparc_regs *regs);
 XXDEBUG_API xxdebug_status xxdebug_get_riscv_regs(xxdebug *debugger, uint64_t tid, xxdebug_riscv_regs *regs);
 XXDEBUG_API xxdebug_status xxdebug_set_riscv_regs(xxdebug *debugger, uint64_t tid, const xxdebug_riscv_regs *regs);
 XXDEBUG_API xxdebug_status xxdebug_get_ppc_regs(xxdebug *debugger, uint64_t tid, xxdebug_ppc_regs *regs);
@@ -925,6 +937,9 @@ XXDEBUG_API xxdebug_status xxdebug_probe_dex(const char *path, xxdebug_format fo
 XXDEBUG_API uint64_t xxdebug_dex_range_end(xxdebug *debugger, uint64_t address, int code);
 XXDEBUG_API xxdebug_status xxdebug_get_dex_frame(xxdebug *debugger, size_t depth, xxdebug_dex_frame *frame, size_t first,
                                                 uint32_t *words, size_t capacity);
+/* Optional input_words counts incoming argument words at the end of the
+ * frame, including the receiver and both halves of wide parameters. */
+XXDEBUG_API xxdebug_status xxdebug_get_dex_frame_ex(xxdebug *debugger, size_t depth, xxdebug_dex_frame *frame, size_t first, uint32_t *words, size_t capacity, uint16_t *input_words);
 XXDEBUG_API xxdebug_status xxdebug_set_dex_register(xxdebug *debugger, size_t index, uint32_t word);
 
 XXDEBUG_API xxdebug_status xxdebug_get_m680x_regs(xxdebug *debugger, uint64_t tid, xxdebug_m680x_regs *regs);

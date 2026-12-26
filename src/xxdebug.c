@@ -176,7 +176,7 @@ char *xxdebug_strdup(const char *text)
 uint64_t xxdebug_mode_mask(xxdebug_mode mode)
 {
     if (mode == XXDEBUG_MODE_X86_16 || mode == XXDEBUG_MODE_Z80 || mode == XXDEBUG_MODE_8080) return UINT64_C(0xFFFF);
-    if (mode == XXDEBUG_MODE_RISCV32 || mode == XXDEBUG_MODE_PPC32_BE || mode == XXDEBUG_MODE_PPC32_LE ||
+    if (mode == XXDEBUG_MODE_SPARC32 || mode == XXDEBUG_MODE_RISCV32 || mode == XXDEBUG_MODE_PPC32_BE || mode == XXDEBUG_MODE_PPC32_LE ||
         mode == XXDEBUG_MODE_M68K || mode == XXDEBUG_MODE_X86_32 || mode == XXDEBUG_MODE_ARM_A32 || mode == XXDEBUG_MODE_ARM_T32 || mode == XXDEBUG_MODE_MIPS32 || mode == XXDEBUG_MODE_MIPS32_BE)
         return UINT64_C(0xFFFFFFFF);
     return UINT64_MAX;
@@ -2473,13 +2473,19 @@ xxdebug_status xxdebug_probe_dex(const char *path, xxdebug_format format)
 
 xxdebug_status xxdebug_get_dex_frame(xxdebug *debugger, size_t depth, xxdebug_dex_frame *frame, size_t first, uint32_t *words, size_t capacity)
 {
+    return xxdebug_get_dex_frame_ex(debugger, depth, frame, first, words, capacity, NULL);
+}
+
+xxdebug_status xxdebug_get_dex_frame_ex(xxdebug *debugger, size_t depth, xxdebug_dex_frame *frame, size_t first, uint32_t *words, size_t capacity, uint16_t *input_words)
+{
     if (!debugger || !frame || (!words && capacity)) return XXDEBUG_E_INVALID_ARGUMENT;
     if (debugger->target != XXDEBUG_TARGET_STOPPED) return XXDEBUG_E_STATE;
 #ifdef XXDEBUG_HAVE_EMUL
-    if (debugger->backend == xxdebug_backend_emul()) return xxdebug_emul_dex_frame(debugger->state, depth, frame, first, words, capacity);
+    if (debugger->backend == xxdebug_backend_emul()) return xxdebug_emul_dex_frame(debugger->state, depth, frame, first, words, capacity, input_words);
 #else
     (void)depth;
     (void)first;
+    (void)input_words;
 #endif
     return XXDEBUG_E_UNSUPPORTED;
 }
@@ -2513,6 +2519,18 @@ xxdebug_status xxdebug_set_m680x_regs(xxdebug *debugger, uint64_t tid, const xxd
     if (!debugger->backend->set_m680x_regs) return XXDEBUG_E_UNSUPPORTED;
     if (!tid) tid = debugger->current_tid;
     return debugger->backend->set_m680x_regs(debugger->state, tid, regs);
+}
+
+xxdebug_status xxdebug_get_sparc_regs(xxdebug *debugger, uint64_t tid, xxdebug_sparc_regs *regs)
+{
+    if (!debugger || !regs) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (debugger->target != XXDEBUG_TARGET_STOPPED) return XXDEBUG_E_STATE;
+#ifdef XXDEBUG_HAVE_EMUL
+    if (debugger->backend == xxdebug_backend_emul()) return xxdebug_emul_sparc_regs(debugger->state, tid, regs);
+#else
+    (void)tid;
+#endif
+    return XXDEBUG_E_UNSUPPORTED;
 }
 
 xxdebug_status xxdebug_get_riscv_regs(xxdebug *debugger, uint64_t tid, xxdebug_riscv_regs *regs)
@@ -3019,6 +3037,25 @@ xxdebug_status xxdebug_disassemble(xxdebug *debugger, uint64_t address, xxdebug_
             text[n - 1] = 0;
         }
         if (length) *length = 16u - slot;
+        return XXDEBUG_OK;
+#else
+        return XXDEBUG_E_UNSUPPORTED;
+#endif
+    }
+    if (mode == XXDEBUG_MODE_SPARC32 || mode == XXDEBUG_MODE_SPARC64) {
+#if USE_ARCH_SPARC
+        cdisasm_sparc_instruction ins = {0};
+        int wide = mode == XXDEBUG_MODE_SPARC64;
+        if ((address & 3u) || (!wide && address > UINT32_MAX)) return XXDEBUG_E_INVALID_ARGUMENT;
+        xxdebug_read_memory(debugger, address, code, 4, &got);
+        if (got != 4) return XXDEBUG_E_ACCESS;
+        size = cdisasm_sparc_decode(wide ? CDISASM_SPARC_CPU_V9 : CDISASM_SPARC_CPU_V8,
+                                    wide ? 64 : 32, code, 4, address, NULL, &ins);
+        if (text && text_size) {
+            if (size) cdisasm_sparc_format(&ins, 0, text, text_size);
+            else snprintf(text, text_size, "(bad)");
+        }
+        if (length) *length = 4;
         return XXDEBUG_OK;
 #else
         return XXDEBUG_E_UNSUPPORTED;

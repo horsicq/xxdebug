@@ -86,7 +86,8 @@ xxdebug_status xxdebug_emul_cil_value(void *state, size_t depth, xxdebug_cil_slo
 xxdebug_status xxdebug_emul_cil_decode(void *state, uint64_t address, char *text, size_t size, uint32_t *length);
 uint64_t xxdebug_emul_dex_range_end(void *state, uint64_t address, int code);
 xxdebug_status xxdebug_emul_dex_probe(const char *path, xxdebug_format format);
-xxdebug_status xxdebug_emul_dex_frame(void *state, size_t depth, xxdebug_dex_frame *frame, size_t first, uint32_t *words, size_t capacity);
+xxdebug_status xxdebug_emul_sparc_regs(void *state, uint64_t tid, xxdebug_sparc_regs *regs);
+xxdebug_status xxdebug_emul_dex_frame(void *state, size_t depth, xxdebug_dex_frame *frame, size_t first, uint32_t *words, size_t capacity, uint16_t *input_words);
 xxdebug_status xxdebug_emul_dex_set(void *state, size_t index, uint32_t word);
 xxdebug_status xxdebug_emul_dex_decode(void *state, uint64_t address, char *text, size_t size, uint32_t *length);
 xxdebug_status xxdebug_emul_fxsave(void *state, uint64_t tid, uint8_t bytes[512]);

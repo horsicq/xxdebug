@@ -151,7 +151,9 @@ static xxdebug_format detect_format(const char *path)
     else if (got >= 4 && !memcmp(header, "PK\003\004", 4)) format = XXDEBUG_FORMAT_APK;
     else if (got >= 20 && header[0] == 0x7f && header[1] == 'E' && header[2] == 'L' && header[3] == 'F') {
         uint32_t machine = header[5] == 2 ? (uint32_t)((header[18] << 8) | header[19]) : rd16(header + 18);
-        if (header[4] == 1 && (machine == 3u || machine == 40u || machine == 20u || machine == 23u || machine == 243u || machine == 8u)) format = XXDEBUG_FORMAT_ELF32;
+        if (header[5] == 2 && header[4] == 1 && (machine == 2u || machine == 18u)) format = XXDEBUG_FORMAT_ELF32;
+        else if (header[5] == 2 && header[4] == 2 && machine == 43u) format = XXDEBUG_FORMAT_ELF64;
+        else if (header[4] == 1 && (machine == 3u || machine == 40u || machine == 20u || machine == 23u || machine == 243u || machine == 8u)) format = XXDEBUG_FORMAT_ELF32;
         else if (header[4] == 2 && (machine == 62u || machine == 183u || machine == 21u || machine == 243u || machine == 8u)) format = XXDEBUG_FORMAT_ELF64;
     } else if (got >= 2 && !memcmp(header, "LX", 2)) {
         format = XXDEBUG_FORMAT_OS2_LX;
@@ -262,6 +264,10 @@ static xxdebug_mode emul_mode(const xxemul *emu)
         case XXEMUL_MODE_MOS65XX_16: return XXDEBUG_MODE_MOS6502;
         case XXEMUL_MODE_SPU_32: return XXDEBUG_MODE_SPU;
         case XXEMUL_MODE_IA64: return XXDEBUG_MODE_IA64;
+#if XXEMUL_ENABLE_SPARC
+        case XXEMUL_MODE_SPARC32: return XXDEBUG_MODE_SPARC32;
+        case XXEMUL_MODE_SPARC64: return XXDEBUG_MODE_SPARC64;
+#endif
         case XXEMUL_MODE_RISCV32: return XXDEBUG_MODE_RISCV32;
         case XXEMUL_MODE_RISCV64: return XXDEBUG_MODE_RISCV64;
         case XXEMUL_MODE_PPC32_BE: return XXDEBUG_MODE_PPC32_BE;
@@ -1110,6 +1116,8 @@ uint64_t xxdebug_emul_range_end(void *state, uint64_t address, int code)
         case XXDEBUG_MODE_MC6809:
         case XXDEBUG_MODE_MOS6502:
         case XXDEBUG_MODE_M68K:
+        case XXDEBUG_MODE_SPARC32:
+        case XXDEBUG_MODE_SPARC64:
         case XXDEBUG_MODE_RISCV32:
         case XXDEBUG_MODE_RISCV64: break;
         default: if (st->format != XXDEBUG_FORMAT_MACHO32 && st->format != XXDEBUG_FORMAT_MACHO64) return 0;
@@ -1487,6 +1495,35 @@ static xxdebug_status emul_set_m680x_regs(void *state, uint64_t tid, const xxdeb
     return from_emul_status(xxemul_set_m680x_state(st->emu, &cpu));
 }
 
+xxdebug_status xxdebug_emul_sparc_regs(void *state, uint64_t tid, xxdebug_sparc_regs *regs)
+{
+#if XXEMUL_ENABLE_SPARC
+    emul_state *st = (emul_state *)state;
+    xxemul_sparc_state cpu;
+    xxdebug_mode mode;
+    xxdebug_status status = emul_get_mode(state, tid, &mode);
+    if (status != XXDEBUG_OK) return status;
+    if (mode != XXDEBUG_MODE_SPARC32 && mode != XXDEBUG_MODE_SPARC64) return XXDEBUG_E_UNSUPPORTED;
+    if (xxemul_get_sparc_state(st->emu, &cpu) != XXEMUL_STATUS_OK) return XXDEBUG_E_UNSUPPORTED;
+    uint64_t mask = xxdebug_mode_mask(mode);
+    regs->mode = mode;
+    regs->pc = cpu.pc & mask;
+    regs->npc = cpu.npc & mask;
+    for (unsigned i = 0; i < 32; ++i) regs->r[i] = cpu.r[i] & mask;
+    regs->sp = regs->r[14] + (mode == XXDEBUG_MODE_SPARC64 ? 2047u : 0u);
+    regs->y = cpu.y;
+    regs->fsr = cpu.fsr & mask;
+    regs->ccr = cpu.ccr & (mode == XXDEBUG_MODE_SPARC64 ? 0xffu : 0x0fu);
+    memcpy(regs->f, cpu.f, sizeof(regs->f));
+    return XXDEBUG_OK;
+#else
+    (void)state;
+    (void)tid;
+    (void)regs;
+    return XXDEBUG_E_UNSUPPORTED;
+#endif
+}
+
 #if XXEMUL_ENABLE_RISCV
 static xxdebug_status emul_get_riscv_regs(void *state, uint64_t tid, xxdebug_riscv_regs *regs)
 {
@@ -1825,6 +1862,9 @@ static const xxdebug_backend emul_backend = {XXDEBUG_BACKEND_ABI,
 #endif
 #if XXEMUL_ENABLE_IA64 && XXEMUL_ENABLE_WINDOWS
                                              XXDEBUG_CAP_IA64_PE |
+#endif
+#if XXEMUL_ENABLE_SPARC && XXEMUL_ENABLE_ELF
+                                             XXDEBUG_CAP_SPARC_ELF |
 #endif
 #if XXEMUL_ENABLE_RISCV && XXEMUL_ENABLE_ELF
                                              XXDEBUG_CAP_RISCV_ELF |

@@ -235,7 +235,7 @@ xxdebug_status xxdebug_emul_dex_probe(const char *path, xxdebug_format format)
 #endif
 }
 
-xxdebug_status xxdebug_emul_dex_frame(void *state, size_t depth, xxdebug_dex_frame *frame, size_t first, uint32_t *words, size_t capacity)
+xxdebug_status xxdebug_emul_dex_frame(void *state, size_t depth, xxdebug_dex_frame *frame, size_t first, uint32_t *words, size_t capacity, uint16_t *input_words)
 {
 #if XXEMUL_ENABLE_DEX
     dex_view *view = ((emul_state *)state)->dex;
@@ -251,12 +251,13 @@ xxdebug_status xxdebug_emul_dex_frame(void *state, size_t depth, xxdebug_dex_fra
     frame->pc = frame->method_base + live.pc;
     frame->sp = dex_stack(view, NULL) + (uint32_t)depth * 4;
     frame->register_count = live.register_count;
+    if (input_words) *input_words = method->ins_size;
     frame->stack_words = (uint16_t)((DEX_STACK_TOP - frame->sp) / 4);
     if (capacity > live.register_count - first) capacity = live.register_count - first;
     if (capacity) memcpy(words, live.registers + first, capacity * sizeof(*words));
     return XXDEBUG_OK;
 #else
-    (void)state; (void)depth; (void)frame; (void)first; (void)words; (void)capacity;
+    (void)state; (void)depth; (void)frame; (void)first; (void)words; (void)capacity; (void)input_words;
     return XXDEBUG_E_UNSUPPORTED;
 #endif
 }

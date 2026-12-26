@@ -145,12 +145,14 @@ int xxdebug_emulator_supports_target(xxdebug_format format, xxdebug_mode mode)
             return XXEMUL_ENABLE_ELF && ((XXEMUL_ENABLE_X86 && mode == XXDEBUG_MODE_X86_32) || (XXEMUL_ENABLE_ARM && arm32) ||
                 (XXEMUL_ENABLE_MIPS && (mode == XXDEBUG_MODE_MIPS32 || mode == XXDEBUG_MODE_MIPS32_BE)) ||
                 (XXEMUL_ENABLE_PPC && (mode == XXDEBUG_MODE_PPC32_LE || mode == XXDEBUG_MODE_PPC32_BE)) ||
+                (XXEMUL_ENABLE_SPARC && mode == XXDEBUG_MODE_SPARC32) ||
                 (XXEMUL_ENABLE_RISCV && mode == XXDEBUG_MODE_RISCV32) || (XXEMUL_ENABLE_SPU && mode == XXDEBUG_MODE_SPU));
         case XXDEBUG_FORMAT_ELF64:
             return XXEMUL_ENABLE_ELF && ((XXEMUL_ENABLE_X86 && mode == XXDEBUG_MODE_X86_64) ||
                 (XXEMUL_ENABLE_ARM && mode == XXDEBUG_MODE_ARM64) ||
                 (XXEMUL_ENABLE_MIPS && (mode == XXDEBUG_MODE_MIPS64 || mode == XXDEBUG_MODE_MIPS64_BE)) ||
                 (XXEMUL_ENABLE_PPC && (mode == XXDEBUG_MODE_PPC64_LE || mode == XXDEBUG_MODE_PPC64_BE)) ||
+                (XXEMUL_ENABLE_SPARC && mode == XXDEBUG_MODE_SPARC64) ||
                 (XXEMUL_ENABLE_RISCV && mode == XXDEBUG_MODE_RISCV64));
         case XXDEBUG_FORMAT_MACHO_I386: return XXEMUL_ENABLE_DARWIN && XXEMUL_ENABLE_X86 && mode == XXDEBUG_MODE_X86_32;
         case XXDEBUG_FORMAT_MACHO_X64: return XXEMUL_ENABLE_DARWIN && XXEMUL_ENABLE_X86 && mode == XXDEBUG_MODE_X86_64;
