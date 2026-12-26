@@ -8,6 +8,7 @@
 
 #include <xxfclib/data/xx_data.h>
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -175,7 +176,7 @@ char *xxdebug_strdup(const char *text)
 uint64_t xxdebug_mode_mask(xxdebug_mode mode)
 {
     if (mode == XXDEBUG_MODE_X86_16 || mode == XXDEBUG_MODE_Z80 || mode == XXDEBUG_MODE_8080) return UINT64_C(0xFFFF);
-    if (mode == XXDEBUG_MODE_PPC32_BE || mode == XXDEBUG_MODE_PPC32_LE ||
+    if (mode == XXDEBUG_MODE_RISCV32 || mode == XXDEBUG_MODE_PPC32_BE || mode == XXDEBUG_MODE_PPC32_LE ||
         mode == XXDEBUG_MODE_M68K || mode == XXDEBUG_MODE_X86_32 || mode == XXDEBUG_MODE_ARM_A32 || mode == XXDEBUG_MODE_ARM_T32 || mode == XXDEBUG_MODE_MIPS32 || mode == XXDEBUG_MODE_MIPS32_BE)
         return UINT64_C(0xFFFFFFFF);
     return UINT64_MAX;
@@ -737,9 +738,10 @@ xxdebug_status xxdebug_get_breakpoint_support(xxdebug *debugger, uint64_t tid, x
         support->sizes = 1u;
         if (own && (mode == XXDEBUG_MODE_ARM64 || mode == XXDEBUG_MODE_ARM64E || mode == XXDEBUG_MODE_ARM_A32 || mode == XXDEBUG_MODE_MIPS32 ||
                     mode == XXDEBUG_MODE_MIPS32_BE || mode == XXDEBUG_MODE_MIPS64 || mode == XXDEBUG_MODE_MIPS64_BE ||
+                    mode == XXDEBUG_MODE_RISCV32 || mode == XXDEBUG_MODE_RISCV64 ||
                     mode == XXDEBUG_MODE_PPC32_BE || mode == XXDEBUG_MODE_PPC32_LE || mode == XXDEBUG_MODE_PPC64_BE || mode == XXDEBUG_MODE_PPC64_LE))
             support->sizes |= 4u;
-        if (own && (mode == XXDEBUG_MODE_ARM_T32 || mode == XXDEBUG_MODE_M68K)) support->sizes |= 2u;
+        if (own && (mode == XXDEBUG_MODE_ARM_T32 || mode == XXDEBUG_MODE_M68K || mode == XXDEBUG_MODE_RISCV32 || mode == XXDEBUG_MODE_RISCV64)) support->sizes |= 2u;
     } else {
         support->sizes = 1u | 2u | 4u;
         if (mode == XXDEBUG_MODE_X86_64) support->sizes |= 8u;
@@ -888,6 +890,7 @@ xxdebug_status xxdebug_create(const xxdebug_backend *backend, const xxdebug_call
           (backend->get_mips_regs == NULL || backend->set_mips_regs == NULL) && (backend->get_mips64_regs == NULL || backend->set_mips64_regs == NULL) &&
           (backend->get_m68k_regs == NULL || backend->set_m68k_regs == NULL) &&
           (backend->get_z80_regs == NULL || backend->set_z80_regs == NULL) &&
+          (backend->get_riscv_regs == NULL || backend->set_riscv_regs == NULL) &&
           (backend->get_ppc_regs == NULL || backend->set_ppc_regs == NULL) &&
           (backend->get_ia64_regs == NULL || backend->set_ia64_regs == NULL) &&
           (backend->get_spu_regs == NULL || backend->set_spu_regs == NULL) &&
@@ -2155,6 +2158,13 @@ xxdebug_status xxdebug_get_mode(xxdebug *debugger, uint64_t tid, xxdebug_mode *m
         if (status == XXDEBUG_OK) *mode = regs.mode;
         if (status != XXDEBUG_E_UNSUPPORTED) return status;
     }
+    if (debugger->backend->get_riscv_regs) {
+        xxdebug_riscv_regs regs;
+        status = debugger->backend->get_riscv_regs(debugger->state, tid, &regs);
+        if (status == XXDEBUG_OK) *mode = regs.mode;
+        if (status != XXDEBUG_E_UNSUPPORTED) return status;
+    }
+
     if (debugger->backend->get_ppc_regs) {
         xxdebug_ppc_regs regs;
         status = debugger->backend->get_ppc_regs(debugger->state, tid, &regs);
@@ -2298,11 +2308,17 @@ xxdebug_status xxdebug_probe_elf_initializer(const char *path, xxdebug_format fo
 
 xxdebug_status xxdebug_probe_elf_functions(const char *path, xxdebug_format format, uint64_t *entry, xxdebug_elf_function_fn visit, void *context)
 {
+    return xxdebug_probe_elf_image(path, format, entry, visit, context, NULL);
+}
+
+xxdebug_status xxdebug_probe_elf_image(const char *path, xxdebug_format format, uint64_t *entry, xxdebug_elf_function_fn visit, void *context, int *executable)
+{
+    if (executable) *executable = 0;
     if (!entry) return XXDEBUG_E_INVALID_ARGUMENT;
     *entry = 0;
     if (!path || !*path || (format != XXDEBUG_FORMAT_ELF32 && format != XXDEBUG_FORMAT_ELF64)) return XXDEBUG_E_INVALID_ARGUMENT;
 #ifdef XXDEBUG_HAVE_EMUL
-    return xxdebug_emul_probe_elf_initializer(path, format, entry, visit, context);
+    return xxdebug_emul_probe_elf_image(path, format, entry, visit, context, executable);
 #else
     (void)visit;
     (void)context;
@@ -2431,6 +2447,24 @@ xxdebug_status xxdebug_set_m680x_regs(xxdebug *debugger, uint64_t tid, const xxd
     if (!debugger->backend->set_m680x_regs) return XXDEBUG_E_UNSUPPORTED;
     if (!tid) tid = debugger->current_tid;
     return debugger->backend->set_m680x_regs(debugger->state, tid, regs);
+}
+
+xxdebug_status xxdebug_get_riscv_regs(xxdebug *debugger, uint64_t tid, xxdebug_riscv_regs *regs)
+{
+    if (!debugger || !regs) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (!target_created(debugger)) return XXDEBUG_E_STATE;
+    if (!debugger->backend->get_riscv_regs) return XXDEBUG_E_UNSUPPORTED;
+    if (!tid) tid = debugger->current_tid;
+    return debugger->backend->get_riscv_regs(debugger->state, tid, regs);
+}
+
+xxdebug_status xxdebug_set_riscv_regs(xxdebug *debugger, uint64_t tid, const xxdebug_riscv_regs *regs)
+{
+    if (!debugger || !regs) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (!target_created(debugger)) return XXDEBUG_E_STATE;
+    if (!debugger->backend->set_riscv_regs) return XXDEBUG_E_UNSUPPORTED;
+    if (!tid) tid = debugger->current_tid;
+    return debugger->backend->set_riscv_regs(debugger->state, tid, regs);
 }
 
 xxdebug_status xxdebug_get_ppc_regs(xxdebug *debugger, uint64_t tid, xxdebug_ppc_regs *regs)
@@ -2907,6 +2941,31 @@ xxdebug_status xxdebug_disassemble(xxdebug *debugger, uint64_t address, xxdebug_
             text[n - 1] = 0;
         }
         if (length) *length = 16u - slot;
+        return XXDEBUG_OK;
+#else
+        return XXDEBUG_E_UNSUPPORTED;
+#endif
+    }
+    if (mode == XXDEBUG_MODE_RISCV32 || mode == XXDEBUG_MODE_RISCV64) {
+#if USE_ARCH_RISCV
+        cdisasm_riscv_instruction ins = {0};
+        cdisasm_decode_flags flags = {0};
+        int wide = mode == XXDEBUG_MODE_RISCV64;
+        if ((address & 1u) || (!wide && address > UINT32_MAX)) return XXDEBUG_E_INVALID_ARGUMENT;
+        xxdebug_read_memory(debugger, address, code, 2, &got);
+        if (got < 2) return XXDEBUG_E_ACCESS;
+        if ((code[0] & 3u) == 3u) {
+            if (address > xxdebug_mode_mask(mode) - 3u) return XXDEBUG_E_ACCESS;
+            xxdebug_read_memory(debugger, address, code, 4, &got);
+            if (got < 4) return XXDEBUG_E_ACCESS;
+        }
+        size = cdisasm_riscv_decode(wide ? CDISASM_RISCV_CPU_RISCV64 : CDISASM_RISCV_CPU_RISCV32,
+                                    wide ? 64 : 32, code, got, address, &flags, &ins);
+        if (text && text_size) {
+            if (size) cdisasm_riscv_format(&ins, CDISASM_RISCV_FORMAT_ALIASES, text, text_size);
+            else snprintf(text, text_size, "(bad)");
+        }
+        if (length) *length = got;
         return XXDEBUG_OK;
 #else
         return XXDEBUG_E_UNSUPPORTED;

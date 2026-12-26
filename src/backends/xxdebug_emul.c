@@ -148,8 +148,8 @@ static xxdebug_format detect_format(const char *path)
     else if (got >= 4 && !memcmp(header, "PK\003\004", 4)) format = XXDEBUG_FORMAT_APK;
     else if (got >= 20 && header[0] == 0x7f && header[1] == 'E' && header[2] == 'L' && header[3] == 'F') {
         uint32_t machine = header[5] == 2 ? (uint32_t)((header[18] << 8) | header[19]) : rd16(header + 18);
-        if (header[4] == 1 && (machine == 3u || machine == 40u || machine == 20u || machine == 23u || machine == 8u)) format = XXDEBUG_FORMAT_ELF32;
-        else if (header[4] == 2 && (machine == 62u || machine == 183u || machine == 21u || machine == 8u)) format = XXDEBUG_FORMAT_ELF64;
+        if (header[4] == 1 && (machine == 3u || machine == 40u || machine == 20u || machine == 23u || machine == 243u || machine == 8u)) format = XXDEBUG_FORMAT_ELF32;
+        else if (header[4] == 2 && (machine == 62u || machine == 183u || machine == 21u || machine == 243u || machine == 8u)) format = XXDEBUG_FORMAT_ELF64;
     } else if (got >= 2 && !memcmp(header, "LX", 2)) {
         format = XXDEBUG_FORMAT_OS2_LX;
     } else if (got >= 2 && ((header[0] == 'M' && header[1] == 'Z') || (header[0] == 'Z' && header[1] == 'M'))) {
@@ -240,6 +240,8 @@ static xxdebug_mode emul_mode(const xxemul *emu)
         case XXEMUL_MODE_MOS65XX_16: return XXDEBUG_MODE_MOS6502;
         case XXEMUL_MODE_SPU_32: return XXDEBUG_MODE_SPU;
         case XXEMUL_MODE_IA64: return XXDEBUG_MODE_IA64;
+        case XXEMUL_MODE_RISCV32: return XXDEBUG_MODE_RISCV32;
+        case XXEMUL_MODE_RISCV64: return XXDEBUG_MODE_RISCV64;
         case XXEMUL_MODE_PPC32_BE: return XXDEBUG_MODE_PPC32_BE;
         case XXEMUL_MODE_PPC32_LE: return XXDEBUG_MODE_PPC32_LE;
         case XXEMUL_MODE_PPC64_BE: return XXDEBUG_MODE_PPC64_BE;
@@ -271,11 +273,17 @@ static xxdebug_status from_emul_status(xxemul_status status)
 /*  Emulator hooks                                                          */
 /* ------------------------------------------------------------------------ */
 
-xxdebug_status xxdebug_emul_probe_elf_initializer(const char *path, xxdebug_format format, uint64_t *entry, xxdebug_elf_function_fn visit, void *context)
+xxdebug_status xxdebug_emul_probe_elf_image(const char *path, xxdebug_format format, uint64_t *entry, xxdebug_elf_function_fn visit, void *context, int *executable)
 {
     xxemul_status status;
     xxemul *image = xxemul_create_image_file_at(to_emul_format(format), path, 0, &status);
     if (!image) return from_emul_status(status);
+    if (executable && !xxemul_elf_primary_get_info(image)) {
+        status = xxemul_get_current_address(image, entry);
+        *executable = status == XXEMUL_STATUS_OK;
+        xxemul_destroy(image);
+        return from_emul_status(status);
+    }
     status = xxemul_elf_primary_get_entry(image, entry);
     if (visit && status == XXEMUL_STATUS_OK) {
         size_t cursor = 0;
@@ -1312,6 +1320,51 @@ static xxdebug_status emul_set_m680x_regs(void *state, uint64_t tid, const xxdeb
     return from_emul_status(xxemul_set_m680x_state(st->emu, &cpu));
 }
 
+#if XXEMUL_ENABLE_RISCV
+static xxdebug_status emul_get_riscv_regs(void *state, uint64_t tid, xxdebug_riscv_regs *regs)
+{
+    emul_state *st = (emul_state *)state;
+    xxemul_riscv_state cpu;
+    xxdebug_mode mode;
+    xxdebug_status status = emul_get_mode(state, tid, &mode);
+    if (status != XXDEBUG_OK) return status;
+    if (mode != XXDEBUG_MODE_RISCV32 && mode != XXDEBUG_MODE_RISCV64) return XXDEBUG_E_UNSUPPORTED;
+    if (xxemul_get_riscv_state(st->emu, &cpu) != XXEMUL_STATUS_OK) return XXDEBUG_E_UNSUPPORTED;
+    uint64_t mask = xxdebug_mode_mask(mode);
+    regs->mode = mode;
+    regs->pc = cpu.pc & mask;
+    for (unsigned i = 0; i < 32; ++i) regs->x[i] = cpu.x[i] & mask;
+    memcpy(regs->f, cpu.f, sizeof(regs->f));
+    regs->fcsr = cpu.fcsr;
+    return XXDEBUG_OK;
+}
+
+static xxdebug_status emul_set_riscv_regs(void *state, uint64_t tid, const xxdebug_riscv_regs *regs)
+{
+    emul_state *st = (emul_state *)state;
+    xxemul_riscv_state cpu;
+    xxdebug_mode mode;
+    xxdebug_status status = emul_get_mode(state, tid, &mode);
+    if (status != XXDEBUG_OK) return status;
+    if (mode != XXDEBUG_MODE_RISCV32 && mode != XXDEBUG_MODE_RISCV64) return XXDEBUG_E_UNSUPPORTED;
+    uint64_t mask = xxdebug_mode_mask(mode);
+    if (regs->mode != mode || regs->x[0] || regs->pc > mask || (regs->pc & 1u) || regs->fcsr > 255u)
+        return XXDEBUG_E_INVALID_ARGUMENT;
+    if (xxemul_get_riscv_state(st->emu, &cpu) != XXEMUL_STATUS_OK) return XXDEBUG_E_UNSUPPORTED;
+    cpu.pc = regs->pc;
+    for (unsigned i = 1; i < 32; ++i) {
+        if (regs->x[i] > mask) return XXDEBUG_E_INVALID_ARGUMENT;
+        cpu.x[i] = mode == XXDEBUG_MODE_RISCV32 ? (uint64_t)(int64_t)(int32_t)regs->x[i] : regs->x[i];
+    }
+    memcpy(cpu.f, regs->f, sizeof(cpu.f));
+    cpu.fcsr = regs->fcsr;
+    return from_emul_status(xxemul_set_riscv_state(st->emu, &cpu));
+}
+#else
+#define emul_get_riscv_regs NULL
+#define emul_set_riscv_regs NULL
+#endif
+
 static int ppc_mode(xxdebug_mode mode)
 {
     return mode == XXDEBUG_MODE_PPC32_BE || mode == XXDEBUG_MODE_PPC32_LE || mode == XXDEBUG_MODE_PPC64_BE || mode == XXDEBUG_MODE_PPC64_LE;
@@ -1601,6 +1654,9 @@ static const xxdebug_backend emul_backend = {XXDEBUG_BACKEND_ABI,
 #if XXEMUL_ENABLE_IA64 && XXEMUL_ENABLE_WINDOWS
                                              XXDEBUG_CAP_IA64_PE |
 #endif
+#if XXEMUL_ENABLE_RISCV && XXEMUL_ENABLE_ELF
+                                             XXDEBUG_CAP_RISCV_ELF |
+#endif
 #if XXEMUL_ENABLE_PPC && XXEMUL_ENABLE_ELF
                                              XXDEBUG_CAP_PPC_ELF |
 #endif
@@ -1647,7 +1703,9 @@ static const xxdebug_backend emul_backend = {XXDEBUG_BACKEND_ABI,
                                              emul_get_mos6502_regs,
                                              emul_set_mos6502_regs,
                                              emul_get_m680x_regs,
-                                             emul_set_m680x_regs};
+                                             emul_set_m680x_regs,
+                                             emul_get_riscv_regs,
+                                             emul_set_riscv_regs};
 
 const xxdebug_backend *xxdebug_backend_emul(void)
 {

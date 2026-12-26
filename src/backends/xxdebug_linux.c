@@ -2202,7 +2202,9 @@ static const xxdebug_backend lx_backend = {XXDEBUG_BACKEND_ABI,
                                            NULL,  /* 6502 get */
                                            NULL,  /* 6502 set */
                                            NULL,  /* M680x get */
-                                           NULL}; /* M680x set */
+                                           NULL, /* M680x set */
+                                           NULL, /* RISC-V get */
+                                           NULL}; /* RISC-V set */
 
 const xxdebug_backend *xxdebug_backend_linux(void)
 {

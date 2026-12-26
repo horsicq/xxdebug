@@ -58,10 +58,10 @@ extern "C" {
 
 #define XXDEBUG_VERSION_MAJOR 0
 #define XXDEBUG_VERSION_MINOR 2
-/* ABI 13 adds M680x callbacks. ABI 12 added MOS 6502. ABI 11 added SPU. ABI 10 added IA-64. ABI 9 added PowerPC, ABI 8 Z80/8080, ABI 7 MC68000,
+/* ABI 14 adds RISC-V register callbacks. ABI 13 added M680x callbacks. ABI 12 added MOS 6502. ABI 11 added SPU. ABI 10 added IA-64. ABI 9 added PowerPC, ABI 8 Z80/8080, ABI 7 MC68000,
  * ABI 6 MIPS64, ABI 5 MIPS32,
  * ABI 4 ARM32, and ABI 3 the image-base override. Recompile backends/clients. */
-#define XXDEBUG_BACKEND_ABI 13u
+#define XXDEBUG_BACKEND_ABI 14u
 
 typedef struct xxdebug xxdebug;
 
@@ -109,6 +109,8 @@ typedef uint32_t xxdebug_mode;
 #define XXDEBUG_MODE_MOS6502 UINT32_C(0x801)
 #define XXDEBUG_MODE_SPU UINT32_C(0x701)
 #define XXDEBUG_MODE_IA64 UINT32_C(0x601)
+#define XXDEBUG_MODE_RISCV32 UINT32_C(0xb01)
+#define XXDEBUG_MODE_RISCV64 UINT32_C(0xb02)
 #define XXDEBUG_MODE_PPC32_BE UINT32_C(0x501)
 #define XXDEBUG_MODE_PPC32_LE UINT32_C(0x502)
 #define XXDEBUG_MODE_PPC64_BE UINT32_C(0x503)
@@ -270,6 +272,13 @@ typedef struct xxdebug_z80_regs {
     uint16_t pc, sp, bc, de, hl, ix, iy;
     uint8_t a, f;
 } xxdebug_z80_regs;
+
+/* Integer registers are zero extended on RV32. Floating registers are raw bits. */
+typedef struct xxdebug_riscv_regs {
+    xxdebug_mode mode;
+    uint64_t pc, x[32], f[32];
+    uint32_t fcsr;
+} xxdebug_riscv_regs;
 
 /* Classic PowerPC scalar state. PPC32 values are zero extended. */
 typedef struct xxdebug_ppc_regs {
@@ -570,6 +579,7 @@ typedef uint32_t xxdebug_caps;
 #define XXDEBUG_CAP_CBM_PRG UINT32_C(0x40000)
 #define XXDEBUG_CAP_SPU_ELF UINT32_C(0x20000) /* Standalone SPU ELF32 */
 #define XXDEBUG_CAP_IA64_PE UINT32_C(0x10000) /* IA-64 PE32+ entry descriptors */
+#define XXDEBUG_CAP_RISCV_ELF UINT32_C(0x400000) /* Static RISC-V Linux ELF */
 #define XXDEBUG_CAP_PPC_ELF UINT32_C(0x8000) /* Static PowerPC Linux ELF */
 #define XXDEBUG_CAP_CPM UINT32_C(0x4000) /* CP/M COM on Z80 and Intel 8080 */
 #define XXDEBUG_CAP_STEP_POINTS UINT32_C(0x2000) /* per-thread instruction monitoring, native x86 */
@@ -663,6 +673,8 @@ typedef struct xxdebug_backend {
     xxdebug_status (*set_mos6502_regs)(void *state, uint64_t tid, const xxdebug_mos6502_regs *regs);
     xxdebug_status (*get_m680x_regs)(void *state, uint64_t tid, xxdebug_m680x_regs *regs);
     xxdebug_status (*set_m680x_regs)(void *state, uint64_t tid, const xxdebug_m680x_regs *regs);
+    xxdebug_status (*get_riscv_regs)(void *state, uint64_t tid, xxdebug_riscv_regs *regs);
+    xxdebug_status (*set_riscv_regs)(void *state, uint64_t tid, const xxdebug_riscv_regs *regs);
 } xxdebug_backend;
 
 /* Built-in engines. A backend that is not compiled for this host returns
@@ -796,6 +808,8 @@ XXDEBUG_API xxdebug_status xxdebug_get_m68k_regs(xxdebug *debugger, uint64_t tid
 XXDEBUG_API xxdebug_status xxdebug_set_m68k_regs(xxdebug *debugger, uint64_t tid, const xxdebug_m68k_regs *regs);
 XXDEBUG_API xxdebug_status xxdebug_get_z80_regs(xxdebug *debugger, uint64_t tid, xxdebug_z80_regs *regs);
 XXDEBUG_API xxdebug_status xxdebug_set_z80_regs(xxdebug *debugger, uint64_t tid, const xxdebug_z80_regs *regs);
+XXDEBUG_API xxdebug_status xxdebug_get_riscv_regs(xxdebug *debugger, uint64_t tid, xxdebug_riscv_regs *regs);
+XXDEBUG_API xxdebug_status xxdebug_set_riscv_regs(xxdebug *debugger, uint64_t tid, const xxdebug_riscv_regs *regs);
 XXDEBUG_API xxdebug_status xxdebug_get_ppc_regs(xxdebug *debugger, uint64_t tid, xxdebug_ppc_regs *regs);
 XXDEBUG_API xxdebug_status xxdebug_set_ppc_regs(xxdebug *debugger, uint64_t tid, const xxdebug_ppc_regs *regs);
 XXDEBUG_API xxdebug_status xxdebug_get_ia64_regs(xxdebug *debugger, uint64_t tid, xxdebug_ia64_regs *regs);
@@ -830,6 +844,11 @@ typedef struct xxdebug_cil_value {
 typedef int (*xxdebug_elf_function_fn)(void *context, const char *name, uint64_t address);
 XXDEBUG_API xxdebug_status xxdebug_probe_elf_functions(const char *path, xxdebug_format format, uint64_t *entry,
                                                        xxdebug_elf_function_fn visit, void *context);
+
+/* As above, but also accept a loadable executable when executable is supplied.
+ * For executables return its initial PC and set *executable to one. */
+XXDEBUG_API xxdebug_status xxdebug_probe_elf_image(const char *path, xxdebug_format format, uint64_t *entry,
+                                                   xxdebug_elf_function_fn visit, void *context, int *executable);
 
 /* Validate a primary ELF shared object without executing guest code.
  * The first initializer retains the Thumb tag. NOT_FOUND means no initializer. */
