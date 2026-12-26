@@ -362,6 +362,7 @@ typedef struct xxdebug_bp_support {
 
 typedef uint32_t xxdebug_bp_flags;
 #define XXDEBUG_BPF_TEMPORARY UINT32_C(1) /* delete after the first hit */
+#define XXDEBUG_BPF_AFTER_INIT UINT32_C(4) /* ELF emulator: defer until selected export dispatch */
 #define XXDEBUG_BPF_DISABLED UINT32_C(2)  /* create disabled */
 
 typedef uint32_t xxdebug_bp_hit_mode;

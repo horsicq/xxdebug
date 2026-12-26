@@ -571,21 +571,12 @@ static xxdebug_status emul_launch(void *state, const xxdebug_launch_options *opt
         argc = 1;
     }
 #if XXEMUL_ENABLE_ELF
-    if ((format == XXDEBUG_FORMAT_ELF32 || format == XXDEBUG_FORMAT_ELF64) && argc > 1 && argv[1] &&
-        !strncmp(argv[1], "--export=", 9) && xxemul_elf_primary_get_info(st->emu)) {
-        if (argc > 129 || !argv[1][9]) {
-            emul_unload(st);
-            return XXDEBUG_E_INVALID_ARGUMENT;
-        }
-        es = xxemul_elf_primary_select_function(st->emu, argv[1] + 9, &selected_export);
+    if (format == XXDEBUG_FORMAT_ELF32 || format == XXDEBUG_FORMAT_ELF64) {
+        es = xxemul_elf_primary_launch_args(st->emu, &argc, &argv, guest_argv, sizeof(guest_argv) / sizeof(*guest_argv), &selected_export);
         if (es != XXEMUL_STATUS_OK) {
             emul_unload(st);
             return es == XXEMUL_STATUS_ADDRESS_FAULT ? XXDEBUG_E_NOT_FOUND : from_emul_status(es);
         }
-        guest_argv[0] = argv[0];
-        for (int i = 2; i < argc; ++i) guest_argv[i - 1] = argv[i];
-        guest_argv[--argc] = NULL;
-        argv = guest_argv;
     }
 #endif
     st->path = xxdebug_strdup(opts->path);
@@ -654,7 +645,8 @@ static const emul_bp *emul_exec_bp_at(emul_state *st, uint64_t address)
 #if XXEMUL_ENABLE_ELF
             /* A constructor may invoke the export, or even share its PC.
              * Keep explicit user stops independent of the loader phase. */
-            if (bp->bp.id == st->entry_id && xxemul_elf_primary_function_pending(st->emu)) continue;
+            if ((bp->bp.id == st->entry_id || (bp->bp.flags & XXDEBUG_BPF_AFTER_INIT)) &&
+                xxemul_elf_primary_function_pending(st->emu)) continue;
 #endif
             return bp;
         }

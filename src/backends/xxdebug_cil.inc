@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: MIT */
 #if XXEMUL_ENABLE_DOTNET
 #include <xxemul/xxemul_dotnet_runtime.h>
+#include <xxemul/xxemul_dotnet_bcl.h>
 #define CIL_BASE UINT32_C(0x10000)
 #define CIL_STACK_TOP UINT32_C(0xfffe0000)
 
@@ -63,6 +64,11 @@ static uint32_t cil_pc(const cil_view *view)
     return cil_address(view, r->method_index, r->pc);
 }
 
+static void cil_console_output(void *context, unsigned stream, const char *data, size_t size)
+{
+    if (size) emul_output(context, (int)stream, data, size);
+}
+
 static xxdebug_status cil_open(emul_state *st, const xxdebug_launch_options *opts)
 {
     xxemul_status status;
@@ -102,6 +108,8 @@ static xxdebug_status cil_open(emul_state *st, const xxdebug_launch_options *opt
     qsort(view->methods, view->count, sizeof(*view->methods), cil_compare);
     view->session = xxemul_dotnet_debug_start(view->program, entry, argv, (size_t)argc, 0, &status);
     if (!view->session) return from_emul_status(status);
+    status = xxemul_dotnet_debug_enable_console(view->session, cil_console_output, st);
+    if (status != XXEMUL_STATUS_OK) return from_emul_status(status);
     st->image_entry = cil_address(view, entry, 0);
     st->mode = view->width == 8 ? XXDEBUG_MODE_CIL64 : XXDEBUG_MODE_CIL32;
     return XXDEBUG_OK;
