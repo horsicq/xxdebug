@@ -19,6 +19,7 @@
 #if XXEMUL_ENABLE_M680X
 #include <cdisasm/cdisasm_m680x.h>
 #endif
+#include <xxemul/xxemul_legacy.h>
 #include <xxemul/xxemul_elf.h>
 
 #include <stdio.h>
@@ -1836,6 +1837,10 @@ static const char *emul_symbol_name(void *state, uint64_t address)
 #if XXEMUL_ENABLE_ELF
     const char *name = xxemul_elf_describe_symbol(st->emu, address, st->symbol_detail, sizeof(st->symbol_detail));
     if (name) return name;
+#endif
+#if XXEMUL_ENABLE_MSDOS
+    const char *timer = xxemul_dos_timer_label(st->emu, address, st->symbol_detail, sizeof(st->symbol_detail));
+    if (timer) return timer;
 #endif
     return xxemul_symbol_qualified_name(st->emu, address);
 }
