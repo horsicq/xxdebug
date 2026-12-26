@@ -36,6 +36,11 @@ function(xxdebug_add_dependencies)
     set(XXEMUL_BUILD_TESTS OFF)
     set(XXEMUL_BUILD_CLI OFF)
     set(XXEMUL_BUILD_VIEWER OFF)
+    # The compact native_emul profile otherwise omits process I/O and
+    # thread services needed by the hosted debugger.
+    if(XXDEBUG_WITH_NATIVE)
+        set(XXFC_EMUL_WIDGETS ON)
+    endif()
     set(XXFC_BUILD_TESTS OFF)
     set(XXFC_BUILD_SAMPLES OFF)
     set(CDISASM_BUILD_SHARED_LIBS OFF)

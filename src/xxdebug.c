@@ -3524,6 +3524,7 @@ const char *xxdebug_status_string(xxdebug_status status)
         case XXDEBUG_E_EXISTS: return "already exists";
         case XXDEBUG_E_NO_RESOURCES: return "no free resources";
         case XXDEBUG_E_BAD_IMAGE: return "bad executable image";
+        case XXDEBUG_E_NO_COMMAND_LINE: return "target has no command line, remove program arguments";
         default: return "unknown error";
     }
 }

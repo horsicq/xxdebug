@@ -83,6 +83,7 @@ typedef int32_t xxdebug_status;
 #define XXDEBUG_E_EXISTS (-10)
 #define XXDEBUG_E_NO_RESOURCES (-11) /* e.g. all debug registers used */
 #define XXDEBUG_E_BAD_IMAGE (-12)
+#define XXDEBUG_E_NO_COMMAND_LINE (-13) /* format has no guest argument interface */
 
 #define XXDEBUG_INFINITE UINT32_C(0xFFFFFFFF)
 
@@ -682,6 +683,9 @@ typedef struct xxdebug_backend {
 XXDEBUG_API const xxdebug_backend *xxdebug_backend_windows(void);
 XXDEBUG_API const xxdebug_backend *xxdebug_backend_linux(void);
 XXDEBUG_API const xxdebug_backend *xxdebug_backend_macos(void);
+/* Compile-time availability of a concrete guest format and CPU pair.
+ * Does not load the file or validate its ABI, entry point or dependencies. */
+XXDEBUG_API int xxdebug_emulator_supports_target(xxdebug_format format, xxdebug_mode mode);
 XXDEBUG_API const xxdebug_backend *xxdebug_backend_emul(void);
 /* The native engine of this host (Windows, Linux, or macOS ARM64), or NULL. */
 XXDEBUG_API const xxdebug_backend *xxdebug_backend_native(void);

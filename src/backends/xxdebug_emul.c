@@ -193,6 +193,9 @@ static xxdebug_format detect_format(const char *path)
         format = XXDEBUG_FORMAT_CBM_PRG;
     } else if (ends_with_ci(path, ".com")) {
         format = XXDEBUG_FORMAT_COM;
+#ifdef XXDEBUG_HAVE_CPM
+        if (!xxdebug_emulator_supports_target(format, XXDEBUG_MODE_X86_16)) format = XXDEBUG_FORMAT_CPM_Z80;
+#endif
     }
     fclose(file);
     return format;
@@ -275,6 +278,7 @@ static xxdebug_status from_emul_status(xxemul_status status)
 
 xxdebug_status xxdebug_emul_probe_elf_image(const char *path, xxdebug_format format, uint64_t *entry, xxdebug_elf_function_fn visit, void *context, int *executable)
 {
+#if XXEMUL_ENABLE_ELF
     xxemul_status status;
     xxemul *image = xxemul_create_image_file_at(to_emul_format(format), path, 0, &status);
     if (!image) return from_emul_status(status);
@@ -295,6 +299,15 @@ xxdebug_status xxdebug_emul_probe_elf_image(const char *path, xxdebug_format for
     xxemul_destroy(image);
     if (status != XXEMUL_STATUS_OK) return from_emul_status(status);
     return *entry ? XXDEBUG_OK : XXDEBUG_E_NOT_FOUND;
+#else
+    (void)path;
+    (void)format;
+    (void)entry;
+    (void)visit;
+    (void)context;
+    (void)executable;
+    return XXDEBUG_E_UNSUPPORTED;
+#endif
 }
 
 static void emul_output(void *context, int stream, const void *bytes, size_t size)
@@ -435,8 +448,11 @@ static xxdebug_status emul_launch(void *state, const xxdebug_launch_options *opt
     const char *const *argv = opts->argv;
     int argc = opts->argc;
     const char *self_argv[1];
-    uint64_t mapped_entry = 0u, selected_export = 0;
+    uint64_t mapped_entry = 0u;
+#if XXEMUL_ENABLE_ELF
+    uint64_t selected_export = 0;
     const char *guest_argv[129]; /* Same 128-string bound as ELF process startup. */
+#endif
 
     if (st->phase != EMUL_IDLE && st->phase != EMUL_DONE) return XXDEBUG_E_STATE;
     emul_unload(st);
@@ -499,6 +515,7 @@ static xxdebug_status emul_launch(void *state, const xxdebug_launch_options *opt
         argv = self_argv;
         argc = 1;
     }
+#if XXEMUL_ENABLE_ELF
     if ((format == XXDEBUG_FORMAT_ELF32 || format == XXDEBUG_FORMAT_ELF64) && argc > 1 && argv[1] &&
         !strncmp(argv[1], "--export=", 9) && xxemul_elf_primary_get_info(st->emu)) {
         if (argc > 129 || !argv[1][9]) {
@@ -515,6 +532,7 @@ static xxdebug_status emul_launch(void *state, const xxdebug_launch_options *opt
         guest_argv[--argc] = NULL;
         argv = guest_argv;
     }
+#endif
     st->path = xxdebug_strdup(opts->path);
     st->working_directory = xxdebug_strdup(opts->working_directory != NULL ? opts->working_directory : ".");
     if (st->path == NULL || st->working_directory == NULL) {
@@ -529,11 +547,15 @@ static xxdebug_status emul_launch(void *state, const xxdebug_launch_options *opt
     if (format != XXDEBUG_FORMAT_CPM_Z80 && format != XXDEBUG_FORMAT_CPM_8080)
         es = xxemul_start_process(st->emu, to_emul_format(format), st->path, st->working_directory, argc, argv);
     if (es != XXEMUL_STATUS_OK) {
+        int no_command_line = format == XXDEBUG_FORMAT_CBM_PRG || format == XXDEBUG_FORMAT_S19_6800 ||
+                              format == XXDEBUG_FORMAT_S19_6809 || xxemul_get_arch(st->emu) == XXEMUL_ARCH_SPU;
         emul_unload(st);
+        if (es == XXEMUL_STATUS_INVALID_ARGUMENT && argc > 1 && no_command_line) return XXDEBUG_E_NO_COMMAND_LINE;
         return from_emul_status(es);
     }
     if (format == XXDEBUG_FORMAT_PE32 || format == XXDEBUG_FORMAT_PE64) st->image_entry = mapped_entry;
     else (void)xxemul_get_current_address(st->emu, &st->image_entry);
+#if XXEMUL_ENABLE_ELF
     if (format == XXDEBUG_FORMAT_ELF32 || format == XXDEBUG_FORMAT_ELF64) {
         uint64_t initializer = 0;
         if (xxemul_elf_primary_get_entry(st->emu, &initializer) == XXEMUL_STATUS_OK) {
@@ -542,6 +564,7 @@ static xxdebug_status emul_launch(void *state, const xxdebug_launch_options *opt
             st->image_entry = initializer;
         }
     }
+#endif
     st->mode = emul_mode(st->emu);
     emul_install_hooks(st);
     emul_ready(st, opts, format);
@@ -944,9 +967,19 @@ uint64_t xxdebug_emul_range_end(void *state, uint64_t address, int code)
     if (!st) return 0;
     if (st->mode == XXDEBUG_MODE_DALVIK) return xxdebug_emul_dex_range_end(state, address, code);
     if (st->mode == XXDEBUG_MODE_CIL32 || st->mode == XXDEBUG_MODE_CIL64) return xxdebug_emul_cil_range_end(state, address, code);
-    /* Darwin's initial stack ends at the top of its nonzero-based arena.
-     * Other targets may have mappings beyond their primary image. */
-    if (!st->emu || st->format != XXDEBUG_FORMAT_MACHO64) return 0;
+    /* Stop linear previews at the end of local store or flat guest RAM.
+     * A separate guest mapping outside the primary arena has no known bound. */
+    if (!st->emu) return 0;
+    switch (st->mode) {
+        case XXDEBUG_MODE_SPU:
+        case XXDEBUG_MODE_MC6800:
+        case XXDEBUG_MODE_MC6809:
+        case XXDEBUG_MODE_MOS6502:
+        case XXDEBUG_MODE_M68K:
+        case XXDEBUG_MODE_RISCV32:
+        case XXDEBUG_MODE_RISCV64: break;
+        default: if (st->format != XXDEBUG_FORMAT_MACHO64) return 0;
+    }
     uint64_t base = xxemul_get_region_address(st->emu);
     uint64_t size = xxemul_get_region_size(st->emu);
     return size <= UINT64_MAX - base && address >= base && address - base < size ? base + size : 0;
