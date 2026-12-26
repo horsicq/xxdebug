@@ -12,6 +12,41 @@
 #include <xxemul/xxemul_atarist.h>
 #endif
 
+#if defined(XXDEBUG_HAVE_EMUL) && (XXEMUL_ENABLE_WIN16 || XXEMUL_ENABLE_OS2 || XXEMUL_ENABLE_AMIGAOS)
+#include <xxemul/xxemul_legacy.h>
+#endif
+
+int xxdebug_probe_hunk_layout(uint64_t size, int (*read_at)(void *, uint64_t, void *, size_t), void *context)
+{
+#if defined(XXDEBUG_HAVE_EMUL) && XXEMUL_ENABLE_AMIGAOS
+    return xxemul_probe_hunk_layout(size, read_at, context);
+#else
+    (void)size; (void)read_at; (void)context;
+    return 0;
+#endif
+}
+
+int xxdebug_probe_ne_layout(uint64_t size, uint32_t offset, const void *header, size_t length,
+                                 int (*read_at)(void *, uint64_t, void *, size_t), void *context)
+{
+#if defined(XXDEBUG_HAVE_EMUL) && XXEMUL_ENABLE_WIN16
+    return xxemul_probe_ne_layout(size, offset, header, length, read_at, context);
+#else
+    (void)size; (void)offset; (void)header; (void)length; (void)read_at; (void)context;
+    return 0;
+#endif
+}
+
+int xxdebug_probe_lx_layout(struct xx_io_device *io, uint32_t offset)
+{
+#if defined(XXDEBUG_HAVE_EMUL) && XXEMUL_ENABLE_OS2
+    return xxemul_probe_lx_layout(io, offset);
+#else
+    (void)io; (void)offset;
+    return 0;
+#endif
+}
+
 int xxdebug_atari_relocations_valid(uint32_t length, const void *stream, size_t size)
 {
 #if defined(XXDEBUG_HAVE_EMUL) && XXEMUL_ENABLE_ATARIST
@@ -47,6 +82,35 @@ xxdebug_status xxdebug_probe_8bit_image(xxdebug_format format, const void *data,
     return status == XXEMUL_STATUS_OK ? XXDEBUG_OK : XXDEBUG_E_BAD_IMAGE;
 #else
     return XXDEBUG_E_UNSUPPORTED;
+#endif
+}
+
+int xxdebug_select_macho_slice(const void *prefix, size_t prefix_size, uint64_t file_size,
+                              uint64_t *offset_out, uint64_t *length_out, uint32_t *cpu_out, uint32_t *subtype_out)
+{
+    return xxdebug_select_macho_slice_for(0, prefix, prefix_size, file_size, offset_out, length_out, cpu_out, subtype_out);
+}
+
+int xxdebug_select_macho_slice_for(xxdebug_format requested, const void *prefix, size_t prefix_size, uint64_t file_size,
+                              uint64_t *offset_out, uint64_t *length_out, uint32_t *cpu_out, uint32_t *subtype_out)
+{
+#ifdef XXDEBUG_HAVE_EMUL
+    xxemul_image_format image = 0;
+    if (requested) {
+        if (requested < XXDEBUG_FORMAT_MACHO_I386 || requested > XXDEBUG_FORMAT_MACHO_ARM64E) return 0;
+        image = XXEMUL_IMAGE_MACHO_I386 + (requested - XXDEBUG_FORMAT_MACHO_I386);
+    }
+    return xxemul_select_macho_slice_for(image, prefix, prefix_size, file_size, offset_out, length_out, cpu_out, subtype_out);
+#else
+    (void)prefix;
+    (void)prefix_size;
+    (void)file_size;
+    (void)requested;
+    (void)offset_out;
+    (void)length_out;
+    (void)cpu_out;
+    (void)subtype_out;
+    return 0;
 #endif
 }
 
@@ -88,6 +152,11 @@ int xxdebug_emulator_supports_target(xxdebug_format format, xxdebug_mode mode)
                 (XXEMUL_ENABLE_MIPS && (mode == XXDEBUG_MODE_MIPS64 || mode == XXDEBUG_MODE_MIPS64_BE)) ||
                 (XXEMUL_ENABLE_PPC && (mode == XXDEBUG_MODE_PPC64_LE || mode == XXDEBUG_MODE_PPC64_BE)) ||
                 (XXEMUL_ENABLE_RISCV && mode == XXDEBUG_MODE_RISCV64));
+        case XXDEBUG_FORMAT_MACHO_I386: return XXEMUL_ENABLE_DARWIN && XXEMUL_ENABLE_X86 && mode == XXDEBUG_MODE_X86_32;
+        case XXDEBUG_FORMAT_MACHO_X64: return XXEMUL_ENABLE_DARWIN && XXEMUL_ENABLE_X86 && mode == XXDEBUG_MODE_X86_64;
+        case XXDEBUG_FORMAT_MACHO_ARM: return XXEMUL_ENABLE_DARWIN && XXEMUL_ENABLE_ARM && arm32;
+        case XXDEBUG_FORMAT_MACHO_ARM64: return XXEMUL_ENABLE_DARWIN && XXEMUL_ENABLE_ARM && mode == XXDEBUG_MODE_ARM64;
+        case XXDEBUG_FORMAT_MACHO_ARM64E: return XXEMUL_ENABLE_DARWIN && XXEMUL_ENABLE_ARM && mode == XXDEBUG_MODE_ARM64E;
         case XXDEBUG_FORMAT_MACHO32:
             return XXEMUL_ENABLE_DARWIN && ((XXEMUL_ENABLE_X86 && mode == XXDEBUG_MODE_X86_32) || (XXEMUL_ENABLE_ARM && arm32));
         case XXDEBUG_FORMAT_MACHO64:

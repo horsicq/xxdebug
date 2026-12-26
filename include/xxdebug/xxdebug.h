@@ -149,6 +149,12 @@ typedef uint32_t xxdebug_format;
 #define XXDEBUG_FORMAT_DEX UINT32_C(19)
 #define XXDEBUG_FORMAT_APK UINT32_C(20)
 #define XXDEBUG_FORMAT_CIL UINT32_C(21)
+/* Explicit Mach-O CPU selection, for thin and universal executables. */
+#define XXDEBUG_FORMAT_MACHO_I386 UINT32_C(22)
+#define XXDEBUG_FORMAT_MACHO_ARM UINT32_C(23)
+#define XXDEBUG_FORMAT_MACHO_X64 UINT32_C(24)
+#define XXDEBUG_FORMAT_MACHO_ARM64 UINT32_C(25)
+#define XXDEBUG_FORMAT_MACHO_ARM64E UINT32_C(26)
 #define XXDEBUG_FORMAT_S19_6800 UINT32_C(17)
 #define XXDEBUG_FORMAT_S19_6809 UINT32_C(18)
 
@@ -686,11 +692,29 @@ XXDEBUG_API const xxdebug_backend *xxdebug_backend_macos(void);
 /* Compile-time availability of a concrete guest format and CPU pair.
  * Does not load the file or validate its ABI, entry point or dependencies. */
 XXDEBUG_API int xxdebug_emulator_supports_target(xxdebug_format format, xxdebug_mode mode);
+/* Check the Amiga Hunk segment table, bodies and relocations without
+ * allocating guest memory. read_at returns nonzero on a complete read. */
+XXDEBUG_API int xxdebug_probe_hunk_layout(uint64_t size, int (*read_at)(void *, uint64_t, void *, size_t), void *context);
+/* Check NE metadata and the entry segment. read_at returns nonzero on
+ * a complete read. Header begins at the NE signature. */
+XXDEBUG_API int xxdebug_probe_ne_layout(uint64_t size, uint32_t offset, const void *header, size_t length,
+                                 int (*read_at)(void *, uint64_t, void *, size_t), void *context);
+/* Inspect the OS/2 LX object layout and entry page on a borrowed xxfclib device. */
+struct xx_io_device;
+XXDEBUG_API int xxdebug_probe_lx_layout(struct xx_io_device *io, uint32_t offset);
 /* Inspect a GEMDOS relocation stream without creating a guest. */
 XXDEBUG_API int xxdebug_atari_relocations_valid(uint32_t length, const void *stream, size_t size);
 /* Validate a complete S19 or Commodore PRG using the selected loader.
  * Returns the initial PC without executing guest instructions. */
 XXDEBUG_API xxdebug_status xxdebug_probe_8bit_image(xxdebug_format format, const void *data, size_t size, uint64_t *entry);
+/* Select only the requested Mach-O CPU. A zero request accepts any supported CPU. */
+XXDEBUG_API int xxdebug_select_macho_slice_for(xxdebug_format requested, const void *prefix, size_t prefix_size, uint64_t file_size,
+                                  uint64_t *offset_out, uint64_t *length_out, uint32_t *cpu_out, uint32_t *subtype_out);
+/* Inspect a universal Mach-O table, preferring enabled ARM64e, ARM64, x86-64,
+ * ARM32, then i386. Return 32/64 on selection, 0 if unsupported, -1 if invalid.
+ * Outputs are written only on success. Validate the thin header separately. */
+XXDEBUG_API int xxdebug_select_macho_slice(const void *prefix, size_t prefix_size, uint64_t file_size,
+                              uint64_t *offset_out, uint64_t *length_out, uint32_t *cpu_out, uint32_t *subtype_out);
 /* Structural entry probe for a thin Mach-O image or a selected universal slice. */
 XXDEBUG_API int xxdebug_probe_macho_entry(const void *prefix, size_t prefix_size, uint64_t file_size);
 /* Optional runtime detail for the currently delivered emulator exception.
@@ -786,6 +810,16 @@ XXDEBUG_API int xxdebug_visit_linux_modules(xxdebug *debugger, xxdebug_image_fn 
  * A recognized data-only ELF shared object has code == 0. */
 typedef void (*xxdebug_module_fn)(void *user, const char *path, uint64_t base, uint64_t end, uint64_t code);
 XXDEBUG_API int xxdebug_visit_linux_modules_ex(xxdebug *debugger, xxdebug_module_fn visit, void *user);
+/* Guest ELF image spans, excluding the emulator's stack and scratch arena. */
+XXDEBUG_API int xxdebug_visit_emulated_elf_modules(xxdebug *debugger, xxdebug_module_fn visit, void *user);
+XXDEBUG_API int xxdebug_visit_emulated_pe_modules(xxdebug *debugger, xxdebug_module_fn visit, void *user);
+/* The load identifier is zero for the primary image and stable for the
+ * lifetime of each DLL mapping, including repeated LoadLibrary references. */
+typedef void (*xxdebug_pe_module_ex_fn)(void *user, const char *path, uint64_t base, uint64_t end, uint64_t code, uint32_t load_id);
+XXDEBUG_API int xxdebug_visit_emulated_pe_modules_ex(xxdebug *debugger, xxdebug_pe_module_ex_fn visit, void *user);
+/* Verified return PC and minimum post-return SP for the active TLS
+ * callback or DllMain. Returns zero outside a loader callback. */
+XXDEBUG_API int xxdebug_emulated_pe_callback_return(xxdebug *debugger, uint64_t *pc, uint64_t *sp);
 XXDEBUG_API uint64_t xxdebug_pid(const xxdebug *debugger);
 /* Thread of the last reported event. */
 XXDEBUG_API uint64_t xxdebug_current_thread(const xxdebug *debugger);

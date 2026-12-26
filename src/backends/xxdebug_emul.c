@@ -61,6 +61,7 @@ typedef struct emul_state {
     char *path;
     char *working_directory;
     uint64_t slice;
+    uint32_t entry_id; /* Only the automatic stop belongs to the loader. */
     uint64_t image_entry; /* Image entry/first ELF initializer, before loader startup. */
     int capture_output;
     int exit_code;
@@ -69,6 +70,7 @@ typedef struct emul_state {
     uint64_t skip_bp_address;
     int fault_pending; /* last stop was an unrecoverable fault */
     char fault_detail[320];
+    char symbol_detail[1024];
     int at_start;      /* nothing executed yet: entry bp may hit */
     volatile int break_requested;
     xxdebug_vec bps; /* emul_bp */
@@ -184,8 +186,19 @@ static xxdebug_format detect_format(const char *path)
         format = XXDEBUG_FORMAT_MACHO32;
     } else if (got >= 8 && (rd32(header) == UINT32_C(0xcafebabe) || rd32(header) == UINT32_C(0xbebafeca) ||
                             rd32(header) == UINT32_C(0xcafebabf) || rd32(header) == UINT32_C(0xbfbafeca))) {
-        /* The Darwin loader validates the universal table and selects ARM64. */
-        format = XXDEBUG_FORMAT_MACHO64;
+        uint8_t table[8 + 64 * 32];
+        uint64_t offset, length;
+        uint32_t cpu, subtype;
+        if (!fseek(file, 0, SEEK_END)) {
+            long end = ftell(file);
+            rewind(file);
+            size_t n = fread(table, 1, sizeof(table), file);
+            if (end > 0) {
+                int bits = xxemul_select_macho_slice(table, n, (uint64_t)end, &offset, &length, &cpu, &subtype);
+                if (bits == 32) format = XXDEBUG_FORMAT_MACHO32;
+                if (bits == 64) format = XXDEBUG_FORMAT_MACHO64;
+            }
+        }
     } else if (got >= 4 && (rd32(header) & UINT32_C(0xffffff3f)) == UINT32_C(0xf3030000)) {
         format = XXDEBUG_FORMAT_AMIGA_HUNK;
     } else if (got >= 2 && header[0] == 0x60 && header[1] == 0x1a && !ends_with_ci(path, ".com")) {
@@ -216,6 +229,11 @@ static xxemul_image_format to_emul_format(xxdebug_format format)
         case XXDEBUG_FORMAT_PE64: return XXEMUL_IMAGE_PE64;
         case XXDEBUG_FORMAT_ELF32: return XXEMUL_IMAGE_ELF32;
         case XXDEBUG_FORMAT_ELF64: return XXEMUL_IMAGE_ELF64;
+        case XXDEBUG_FORMAT_MACHO_I386: return XXEMUL_IMAGE_MACHO_I386;
+        case XXDEBUG_FORMAT_MACHO_ARM: return XXEMUL_IMAGE_MACHO_ARM;
+        case XXDEBUG_FORMAT_MACHO_X64: return XXEMUL_IMAGE_MACHO_X64;
+        case XXDEBUG_FORMAT_MACHO_ARM64: return XXEMUL_IMAGE_MACHO_ARM64;
+        case XXDEBUG_FORMAT_MACHO_ARM64E: return XXEMUL_IMAGE_MACHO_ARM64E;
         case XXDEBUG_FORMAT_MACHO32: return XXEMUL_IMAGE_MACHO32;
         case XXDEBUG_FORMAT_OS2_LX: return XXEMUL_IMAGE_OS2_LX;
         case XXDEBUG_FORMAT_WINDOWS_NE: return XXEMUL_IMAGE_WINDOWS_NE;
@@ -440,6 +458,7 @@ static void emul_unload(emul_state *st)
     st->phase = EMUL_IDLE;
     st->mode = XXDEBUG_MODE_UNKNOWN;
     st->image_entry = 0u;
+    st->entry_id = 0;
 }
 
 static void emul_close(void *state)
@@ -520,6 +539,8 @@ static xxdebug_status emul_launch(void *state, const xxdebug_launch_options *opt
         st->emu = xxemul_create_image_file_at(to_emul_format(format), opts->path, opts->image_base, &es);
     }
     if (st->emu == NULL) return from_emul_status(es);
+    if (format >= XXDEBUG_FORMAT_MACHO_I386 && format <= XXDEBUG_FORMAT_MACHO_ARM64E)
+        format = format <= XXDEBUG_FORMAT_MACHO_ARM ? XXDEBUG_FORMAT_MACHO32 : XXDEBUG_FORMAT_MACHO64;
     if (st->native_dll_count) {
         const char *selected[XXEMUL_WINDOWS_NATIVE_DLL_MAX_NAMES];
         size_t policy_index;
@@ -609,6 +630,12 @@ static xxdebug_status emul_terminate(void *state, int exit_code)
     return XXDEBUG_OK;
 }
 
+void xxdebug_emul_note_entry(void *state, uint32_t id)
+{
+    emul_state *st = (emul_state *)state;
+    st->entry_id = id;
+}
+
 static const emul_bp *emul_exec_bp_at(emul_state *st, uint64_t address)
 {
     size_t i;
@@ -617,6 +644,11 @@ static const emul_bp *emul_exec_bp_at(emul_state *st, uint64_t address)
         const emul_bp *bp = XXDEBUG_VEC_AT(&st->bps, emul_bp, i);
         if (bp->bp.enabled && bp->bp.address == address &&
             (bp->bp.type == XXDEBUG_BP_SOFTWARE || bp->bp.type == XXDEBUG_BP_HW_EXECUTE || bp->bp.type == XXDEBUG_BP_HIDDEN)) {
+#if XXEMUL_ENABLE_ELF
+            /* A constructor may invoke the export, or even share its PC.
+             * Keep explicit user stops independent of the loader phase. */
+            if (bp->bp.id == st->entry_id && xxemul_elf_primary_function_pending(st->emu)) continue;
+#endif
             return bp;
         }
     }
@@ -704,6 +736,7 @@ static int emul_try_exec(emul_state *st, xxdebug_event *event)
     if (successor == NULL) return 0;
     xxemul_destroy(st->emu);
     st->emu = successor;
+    st->entry_id = 0;
     st->image_entry = emul_current(st);
     st->mode = emul_mode(successor);
     st->format = (st->mode == XXDEBUG_MODE_X86_64 || st->mode == XXDEBUG_MODE_ARM64) ? XXDEBUG_FORMAT_ELF64 : XXDEBUG_FORMAT_ELF32;
@@ -992,9 +1025,79 @@ static xxdebug_status emul_write_memory(void *state, uint64_t address, const voi
     return i == 0 ? XXDEBUG_E_ACCESS : XXDEBUG_OK;
 }
 
+int xxdebug_emul_visit_elf_modules(void *state, xxdebug_module_fn visit, void *user)
+{
+#if XXEMUL_ENABLE_ELF
+    emul_state *st = (emul_state *)state;
+    return st && xxemul_elf_visit_images(st->emu, visit, user);
+#else
+    (void)state;
+    (void)visit;
+    (void)user;
+    return 0;
+#endif
+}
+
+int xxdebug_emul_visit_pe_modules(void *state, xxdebug_module_fn visit, void *user)
+{
+#if XXEMUL_ENABLE_WINDOWS
+    emul_state *st = (emul_state *)state;
+    return st && xxemul_windows_visit_images(st->emu, visit, user);
+#else
+    (void)state;
+    (void)visit;
+    (void)user;
+    return 0;
+#endif
+}
+
+int xxdebug_emul_visit_pe_modules_ex(void *state, xxdebug_pe_module_ex_fn visit, void *user)
+{
+#if XXEMUL_ENABLE_WINDOWS
+    emul_state *st = (emul_state *)state;
+    return st && xxemul_windows_visit_images_ex(st->emu, visit, user);
+#else
+    (void)state;
+    (void)visit;
+    (void)user;
+    return 0;
+#endif
+}
+
+int xxdebug_emul_pe_callback_return(void *state, uint64_t *pc, uint64_t *sp)
+{
+#if XXEMUL_ENABLE_WINDOWS
+    emul_state *st = (emul_state *)state;
+    return st && xxemul_windows_callback_return(st->emu, pc, sp);
+#else
+    (void)state;
+    (void)pc;
+    (void)sp;
+    return 0;
+#endif
+}
+
+const char *xxdebug_emul_loader_operation(void *state, uint64_t address)
+{
+#if XXEMUL_ENABLE_WINDOWS
+    emul_state *st = (emul_state *)state;
+    if (st && (st->format == XXDEBUG_FORMAT_PE32 || st->format == XXDEBUG_FORMAT_PE64))
+        return xxemul_windows_loader_operation(st->emu, address);
+#else
+    (void)state;
+    (void)address;
+#endif
+    return NULL;
+}
+
 uint64_t xxdebug_emul_range_end(void *state, uint64_t address, int code)
 {
     emul_state *st = (emul_state *)state;
+    if (code && xxdebug_emul_loader_operation(state, address)) {
+        xxemul_mode mode = xxemul_get_mode(st->emu);
+        return address + (mode == XXEMUL_MODE_ARM_T32 ? 2u :
+                          mode == XXEMUL_MODE_ARM_A32 || mode == XXEMUL_MODE_ARM_A64 ? 4u : 1u);
+    }
     if (!st) return 0;
     if (st->mode == XXDEBUG_MODE_DALVIK) return xxdebug_emul_dex_range_end(state, address, code);
     if (st->mode == XXDEBUG_MODE_CIL32 || st->mode == XXDEBUG_MODE_CIL64) return xxdebug_emul_cil_range_end(state, address, code);
@@ -1647,6 +1750,7 @@ static xxdebug_status emul_remove_breakpoint(void *state, const xxdebug_breakpoi
 
     for (i = 0; i < st->bps.count; ++i) {
         if (XXDEBUG_VEC_AT(&st->bps, emul_bp, i)->bp.id == bp->id) {
+            if (bp->id == st->entry_id) st->entry_id = 0;
             xxdebug_vec_remove(&st->bps, i);
             return XXDEBUG_OK;
         }
@@ -1692,6 +1796,10 @@ static const char *emul_symbol_name(void *state, uint64_t address)
     }
 #endif
     if (st->emu == NULL) return NULL;
+#if XXEMUL_ENABLE_ELF
+    const char *name = xxemul_elf_describe_symbol(st->emu, address, st->symbol_detail, sizeof(st->symbol_detail));
+    if (name) return name;
+#endif
     return xxemul_symbol_qualified_name(st->emu, address);
 }
 

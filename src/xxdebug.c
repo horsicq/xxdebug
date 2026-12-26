@@ -1426,6 +1426,9 @@ static void on_process_created(xxdebug *debugger, const xxdebug_event *event)
         const xxdebug_bp_policy policy = {XXDEBUG_BP_HIT_ONESHOT, 1};
         if (bp_add(debugger, XXDEBUG_BP_SOFTWARE, event->u.module.entry, 1u, XXDEBUG_BPF_TEMPORARY, &policy, XXDEBUG_SW_DEFAULT, 1, &id) == XXDEBUG_OK) {
             debugger->entry_bp_id = id;
+#ifdef XXDEBUG_HAVE_EMUL
+            if (debugger->backend == xxdebug_backend_emul()) xxdebug_emul_note_entry(debugger->state, id);
+#endif
         }
     }
 }
@@ -1877,6 +1880,58 @@ int xxdebug_visit_linux_images(xxdebug *debugger, xxdebug_image_fn visit, void *
 int xxdebug_visit_linux_modules(xxdebug *debugger, xxdebug_image_fn visit, void *user)
 {
     return visit_images(debugger, visit, user, 1, NULL);
+}
+
+int xxdebug_visit_emulated_elf_modules(xxdebug *debugger, xxdebug_module_fn visit, void *user)
+{
+#ifdef XXDEBUG_HAVE_EMUL
+    if (debugger && debugger->backend == xxdebug_backend_emul())
+        return xxdebug_emul_visit_elf_modules(debugger->state, visit, user);
+#else
+    (void)debugger;
+    (void)visit;
+    (void)user;
+#endif
+    return 0;
+}
+
+int xxdebug_visit_emulated_pe_modules(xxdebug *debugger, xxdebug_module_fn visit, void *user)
+{
+#ifdef XXDEBUG_HAVE_EMUL
+    if (debugger && debugger->backend == xxdebug_backend_emul())
+        return xxdebug_emul_visit_pe_modules(debugger->state, visit, user);
+#else
+    (void)debugger;
+    (void)visit;
+    (void)user;
+#endif
+    return 0;
+}
+
+int xxdebug_visit_emulated_pe_modules_ex(xxdebug *debugger, xxdebug_pe_module_ex_fn visit, void *user)
+{
+#ifdef XXDEBUG_HAVE_EMUL
+    if (debugger && debugger->backend == xxdebug_backend_emul())
+        return xxdebug_emul_visit_pe_modules_ex(debugger->state, visit, user);
+#else
+    (void)debugger;
+    (void)visit;
+    (void)user;
+#endif
+    return 0;
+}
+
+int xxdebug_emulated_pe_callback_return(xxdebug *debugger, uint64_t *pc, uint64_t *sp)
+{
+#ifdef XXDEBUG_HAVE_EMUL
+    if (debugger && debugger->backend == xxdebug_backend_emul())
+        return xxdebug_emul_pe_callback_return(debugger->state, pc, sp);
+#else
+    (void)debugger;
+    (void)pc;
+    (void)sp;
+#endif
+    return 0;
 }
 
 int xxdebug_visit_linux_modules_ex(xxdebug *debugger, xxdebug_module_fn visit, void *user)
@@ -2803,6 +2858,18 @@ xxdebug_status xxdebug_disassemble(xxdebug *debugger, uint64_t address, xxdebug_
         else if (mode == XXDEBUG_MODE_UNKNOWN && status != XXDEBUG_OK) return status;
         if (mode == XXDEBUG_MODE_UNKNOWN) return XXDEBUG_E_UNSUPPORTED;
     }
+#ifdef XXDEBUG_HAVE_EMUL
+    if (debugger->backend == xxdebug_backend_emul()) {
+        const char *operation = xxdebug_emul_loader_operation(debugger->state, address);
+        if (operation) {
+            /* The emulator dispatches this slot without decoding guest bytes. */
+            if (text && text_size) snprintf(text, text_size, "%s", operation);
+            if (length) *length = mode == XXDEBUG_MODE_ARM_T32 ? 2u :
+                mode == XXDEBUG_MODE_ARM64 || mode == XXDEBUG_MODE_ARM_A32 ? 4u : 1u;
+            return XXDEBUG_OK;
+        }
+    }
+#endif
     if (mode == XXDEBUG_MODE_ARM64 || mode == XXDEBUG_MODE_ARM64E || mode == XXDEBUG_MODE_ARM_A32 || mode == XXDEBUG_MODE_ARM_T32) {
 #if USE_ARCH_ARM
         cdisasm_arm_instruction arm;
@@ -3429,6 +3496,28 @@ static int sym_load_table(xxdebug *d, xxdebug_module *module)
     return 1;
 }
 
+/* ARM PE exports can be Thumb pointers. Keep the table unchanged so the
+ * pointer itself still resolves, and never alias neighbouring data bytes. */
+static int sym_thumb_code(xxdebug *d, const xxdebug_module *m, uint32_t rva)
+{
+    uint32_t nt, coff, optional;
+    if (!sym_rd32(d, m->base + 0x3c, &nt) || (uint64_t)nt + 24 > m->size ||
+        !sym_rd32(d, m->base + nt + 4, &coff)) return 0;
+    uint32_t machine = coff & 0xffffu, count = coff >> 16;
+    if ((machine != 0x1c4u && machine != 0x1c2u) || !count || count > 96 ||
+        !sym_rd32(d, m->base + nt + 20, &optional)) return 0;
+    uint64_t sections = (uint64_t)nt + 24 + (optional & 0xffffu);
+    if (sections + 40u * count > m->size) return 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint64_t section = m->base + sections + 40u * i;
+        uint32_t size, start, flags;
+        if (!sym_rd32(d, section + 8, &size) || !sym_rd32(d, section + 12, &start)) return 0;
+        if (rva >= start && rva - start < size)
+            return sym_rd32(d, section + 36, &flags) && (flags & 0x20000000u);
+    }
+    return 0;
+}
+
 /* Name the address by finding its module and matching an export exactly. */
 static const char *sym_resolve(xxdebug *d, uint64_t address)
 {
@@ -3445,8 +3534,16 @@ static const char *sym_resolve(xxdebug *d, uint64_t address)
             m->exports_checked = 1;
         }
         rva = (uint32_t)(address - m->base);
+        uint32_t tagged = t->nfunc;
         for (fi = 0; fi < t->nfunc; ++fi) {
-            if (t->func[fi] != rva) continue;
+            if (t->func[fi] == rva) break;
+            if (!(rva & 1u) && t->func[fi] == rva + 1u && tagged == t->nfunc) tagged = fi;
+        }
+        if (fi == t->nfunc && tagged != t->nfunc && sym_thumb_code(d, m, rva)) {
+            fi = tagged;
+            rva = t->func[fi];
+        }
+        if (fi < t->nfunc) {
             /* Forwarded exports point back into the export section. */
             if (rva >= t->exp_rva && rva - t->exp_rva < t->exp_size) return NULL;
             for (k = 0; k < t->nnames; ++k) {
