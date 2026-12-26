@@ -5,7 +5,62 @@
 
 #ifdef XXDEBUG_HAVE_EMUL
 #include <xxemul/xxemul_config.h>
+#include <xxemul/xxemul.h>
 #endif
+
+#if defined(XXDEBUG_HAVE_EMUL) && XXEMUL_ENABLE_ATARIST
+#include <xxemul/xxemul_atarist.h>
+#endif
+
+int xxdebug_atari_relocations_valid(uint32_t length, const void *stream, size_t size)
+{
+#if defined(XXDEBUG_HAVE_EMUL) && XXEMUL_ENABLE_ATARIST
+    return xxemul_atari_relocations_valid(length, stream, size);
+#else
+    (void)length;
+    (void)stream;
+    (void)size;
+    return 0;
+#endif
+}
+
+xxdebug_status xxdebug_probe_8bit_image(xxdebug_format format, const void *data, size_t size, uint64_t *entry)
+{
+    if (!entry || !data || (format != XXDEBUG_FORMAT_CBM_PRG && format != XXDEBUG_FORMAT_S19_6800 && format != XXDEBUG_FORMAT_S19_6809))
+        return XXDEBUG_E_INVALID_ARGUMENT;
+    *entry = 0;
+    if (!size || size > (format == XXDEBUG_FORMAT_CBM_PRG ? 65538u : 1024u * 1024u)) return XXDEBUG_E_BAD_IMAGE;
+#ifdef XXDEBUG_HAVE_EMUL
+    xxemul_image_format image;
+    if (format == XXDEBUG_FORMAT_CBM_PRG) {
+        if (!XXEMUL_ENABLE_MOS65XX) return XXDEBUG_E_UNSUPPORTED;
+        image = XXEMUL_IMAGE_CBM_PRG;
+    } else {
+        if (!XXEMUL_ENABLE_M680X) return XXDEBUG_E_UNSUPPORTED;
+        image = format == XXDEBUG_FORMAT_S19_6809 ? XXEMUL_IMAGE_S19_6809 : XXEMUL_IMAGE_S19_6800;
+    }
+    xxemul_status status;
+    xxemul *emu = xxemul_create_image(image, data, size, &status);
+    if (!emu) return status == XXEMUL_STATUS_OUT_OF_MEMORY ? XXDEBUG_E_OUT_OF_MEMORY : XXDEBUG_E_BAD_IMAGE;
+    status = xxemul_get_current_address(emu, entry);
+    xxemul_destroy(emu);
+    return status == XXEMUL_STATUS_OK ? XXDEBUG_OK : XXDEBUG_E_BAD_IMAGE;
+#else
+    return XXDEBUG_E_UNSUPPORTED;
+#endif
+}
+
+int xxdebug_probe_macho_entry(const void *prefix, size_t prefix_size, uint64_t file_size)
+{
+#ifdef XXDEBUG_HAVE_EMUL
+    return xxemul_probe_macho_entry(prefix, prefix_size, file_size);
+#else
+    (void)prefix;
+    (void)prefix_size;
+    (void)file_size;
+    return 0;
+#endif
+}
 
 int xxdebug_emulator_supports_target(xxdebug_format format, xxdebug_mode mode)
 {
@@ -33,8 +88,11 @@ int xxdebug_emulator_supports_target(xxdebug_format format, xxdebug_mode mode)
                 (XXEMUL_ENABLE_MIPS && (mode == XXDEBUG_MODE_MIPS64 || mode == XXDEBUG_MODE_MIPS64_BE)) ||
                 (XXEMUL_ENABLE_PPC && (mode == XXDEBUG_MODE_PPC64_LE || mode == XXDEBUG_MODE_PPC64_BE)) ||
                 (XXEMUL_ENABLE_RISCV && mode == XXDEBUG_MODE_RISCV64));
+        case XXDEBUG_FORMAT_MACHO32:
+            return XXEMUL_ENABLE_DARWIN && ((XXEMUL_ENABLE_X86 && mode == XXDEBUG_MODE_X86_32) || (XXEMUL_ENABLE_ARM && arm32));
         case XXDEBUG_FORMAT_MACHO64:
-            return XXEMUL_ENABLE_DARWIN && XXEMUL_ENABLE_ARM && (mode == XXDEBUG_MODE_ARM64 || mode == XXDEBUG_MODE_ARM64E);
+            return XXEMUL_ENABLE_DARWIN && ((XXEMUL_ENABLE_X86 && mode == XXDEBUG_MODE_X86_64) ||
+                (XXEMUL_ENABLE_ARM && (mode == XXDEBUG_MODE_ARM64 || mode == XXDEBUG_MODE_ARM64E)));
         case XXDEBUG_FORMAT_AMIGA_HUNK: return XXEMUL_ENABLE_AMIGAOS && XXEMUL_ENABLE_M68K && mode == XXDEBUG_MODE_M68K;
         case XXDEBUG_FORMAT_ATARI_PRG: return XXEMUL_ENABLE_ATARIST && XXEMUL_ENABLE_M68K && mode == XXDEBUG_MODE_M68K;
         case XXDEBUG_FORMAT_CPM_Z80: return XXEMUL_ENABLE_CPM && XXEMUL_ENABLE_Z80 && mode == XXDEBUG_MODE_Z80;

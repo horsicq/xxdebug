@@ -686,6 +686,16 @@ XXDEBUG_API const xxdebug_backend *xxdebug_backend_macos(void);
 /* Compile-time availability of a concrete guest format and CPU pair.
  * Does not load the file or validate its ABI, entry point or dependencies. */
 XXDEBUG_API int xxdebug_emulator_supports_target(xxdebug_format format, xxdebug_mode mode);
+/* Inspect a GEMDOS relocation stream without creating a guest. */
+XXDEBUG_API int xxdebug_atari_relocations_valid(uint32_t length, const void *stream, size_t size);
+/* Validate a complete S19 or Commodore PRG using the selected loader.
+ * Returns the initial PC without executing guest instructions. */
+XXDEBUG_API xxdebug_status xxdebug_probe_8bit_image(xxdebug_format format, const void *data, size_t size, uint64_t *entry);
+/* Structural entry probe for a thin Mach-O image or a selected universal slice. */
+XXDEBUG_API int xxdebug_probe_macho_entry(const void *prefix, size_t prefix_size, uint64_t file_size);
+/* Optional runtime detail for the currently delivered emulator exception.
+ * Borrowed until resume or teardown. NULL for other stops and backends. */
+XXDEBUG_API const char *xxdebug_emulator_error(const xxdebug *debugger);
 XXDEBUG_API const xxdebug_backend *xxdebug_backend_emul(void);
 /* The native engine of this host (Windows, Linux, or macOS ARM64), or NULL. */
 XXDEBUG_API const xxdebug_backend *xxdebug_backend_native(void);

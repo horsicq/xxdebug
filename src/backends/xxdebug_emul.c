@@ -68,6 +68,7 @@ typedef struct emul_state {
     int skip_bp_address_valid; /* do not re-hit the bp we stopped on */
     uint64_t skip_bp_address;
     int fault_pending; /* last stop was an unrecoverable fault */
+    char fault_detail[320];
     int at_start;      /* nothing executed yet: entry bp may hit */
     volatile int break_requested;
     xxdebug_vec bps; /* emul_bp */
@@ -369,6 +370,32 @@ static void emul_install_hooks(emul_state *st)
 /*  Backend entry points                                                    */
 /* ------------------------------------------------------------------------ */
 
+const char *xxdebug_emul_fault_detail(const void *state)
+{
+    const emul_state *st = (const emul_state *)state;
+    /* Output can be delivered before the exception from the same step. */
+    if (!st || st->phase != EMUL_READY || !st->fault_pending || st->pending_valid) return NULL;
+    return st->fault_detail[0] ? st->fault_detail : NULL;
+}
+
+static void emul_capture_fault(emul_state *st)
+{
+    const char *detail = NULL;
+#ifdef XXDEBUG_HAVE_CPM
+    if (st->cpm) detail = xxemul_cpm_error(st->cpm);
+    else
+#endif
+    if (st->emu) detail = xxemul_process_error(st->emu);
+    /* Process diagnostics are borrowed and can change on the next call.
+     * Keep a single line even if a guest-supplied name contains controls. */
+    size_t i = 0;
+    while (detail && detail[i] && i + 1 < sizeof(st->fault_detail)) {
+        unsigned char ch = (unsigned char)detail[i];
+        st->fault_detail[i++] = ch < 32 || ch == 127 ? ' ' : (char)ch;
+    }
+    st->fault_detail[i] = 0;
+}
+
 static int emul_managed(const emul_state *st)
 {
     return st->mode == XXDEBUG_MODE_DALVIK || st->mode == XXDEBUG_MODE_CIL32 || st->mode == XXDEBUG_MODE_CIL64;
@@ -548,7 +575,8 @@ static xxdebug_status emul_launch(void *state, const xxdebug_launch_options *opt
         es = xxemul_start_process(st->emu, to_emul_format(format), st->path, st->working_directory, argc, argv);
     if (es != XXEMUL_STATUS_OK) {
         int no_command_line = format == XXDEBUG_FORMAT_CBM_PRG || format == XXDEBUG_FORMAT_S19_6800 ||
-                              format == XXDEBUG_FORMAT_S19_6809 || xxemul_get_arch(st->emu) == XXEMUL_ARCH_SPU;
+                              format == XXDEBUG_FORMAT_S19_6809 || xxemul_get_arch(st->emu) == XXEMUL_ARCH_SPU ||
+                              format == XXDEBUG_FORMAT_MACHO32 || (format == XXDEBUG_FORMAT_MACHO64 && xxemul_get_arch(st->emu) == XXEMUL_ARCH_X86);
         emul_unload(st);
         if (es == XXEMUL_STATUS_INVALID_ARGUMENT && argc > 1 && no_command_line) return XXDEBUG_E_NO_COMMAND_LINE;
         return from_emul_status(es);
@@ -789,7 +817,9 @@ static int emul_step_once(emul_state *st, xxdebug_event *event)
             emul_event_base(event, XXDEBUG_EVENT_EXCEPTION, address);
             event->u.exception.os_code = es;
             event->u.exception.first_chance = 1;
-            event->u.exception.code = es == XXEMUL_STATUS_ADDRESS_FAULT ? XXDEBUG_EXC_ACCESS_VIOLATION : XXDEBUG_EXC_ILLEGAL_INSTRUCTION;
+            event->u.exception.code = es == XXEMUL_STATUS_ADDRESS_FAULT ? XXDEBUG_EXC_ACCESS_VIOLATION :
+                                      es == XXEMUL_STATUS_INVALID_IMAGE ? XXDEBUG_EXC_OTHER : XXDEBUG_EXC_ILLEGAL_INSTRUCTION;
+            emul_capture_fault(st);
             st->fault_pending = 1;
             return 1;
     }
@@ -880,8 +910,9 @@ static xxdebug_status emul_resume(void *state, xxdebug_resume_mode mode, uint64_
         st->phase = EMUL_RUNNING;
         return XXDEBUG_OK;
     }
-    if (st->fault_pending && (pass_exception || emul_managed(st))) {
-        /* Nobody handles emulator faults: the process dies. */
+    if (st->fault_pending && (pass_exception || emul_managed(st) || (st->emu && xxemul_is_halted(st->emu)))) {
+        /* A failed loader callback can already have halted the CPU.
+         * Suppressing that stop cannot turn the fault into a normal exit. */
         st->fault_pending = 0;
         st->exit_code = -1;
         st->phase = EMUL_EXITING;
@@ -978,7 +1009,7 @@ uint64_t xxdebug_emul_range_end(void *state, uint64_t address, int code)
         case XXDEBUG_MODE_M68K:
         case XXDEBUG_MODE_RISCV32:
         case XXDEBUG_MODE_RISCV64: break;
-        default: if (st->format != XXDEBUG_FORMAT_MACHO64) return 0;
+        default: if (st->format != XXDEBUG_FORMAT_MACHO32 && st->format != XXDEBUG_FORMAT_MACHO64) return 0;
     }
     uint64_t base = xxemul_get_region_address(st->emu);
     uint64_t size = xxemul_get_region_size(st->emu);

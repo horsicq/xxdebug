@@ -72,6 +72,7 @@ xxdebug_status xxdebug_windows_fxsave(void *state, uint64_t tid, uint8_t bytes[5
 uint64_t xxdebug_emul_range_end(void *state, uint64_t address, int code);
 uint64_t xxdebug_emul_flat_memory_size(void *state);
 xxdebug_status xxdebug_emul_probe_elf_image(const char *path, xxdebug_format format, uint64_t *entry, xxdebug_elf_function_fn visit, void *context, int *executable);
+const char *xxdebug_emul_fault_detail(const void *state);
 xxdebug_status xxdebug_emul_cil_probe(const char *path, unsigned *width);
 uint64_t xxdebug_emul_cil_range_end(void *state, uint64_t address, int code);
 xxdebug_status xxdebug_emul_cil_frame(void *state, size_t depth, xxdebug_cil_frame *frame);

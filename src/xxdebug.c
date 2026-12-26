@@ -2337,6 +2337,17 @@ xxdebug_status xxdebug_probe_cil(const char *path, unsigned *width)
 #endif
 }
 
+const char *xxdebug_emulator_error(const xxdebug *debugger)
+{
+#ifdef XXDEBUG_HAVE_EMUL
+    if (debugger && debugger->target == XXDEBUG_TARGET_STOPPED && debugger->backend == xxdebug_backend_emul())
+        return xxdebug_emul_fault_detail(debugger->state);
+#else
+    (void)debugger;
+#endif
+    return NULL;
+}
+
 uint64_t xxdebug_cil_range_end(xxdebug *debugger, uint64_t address, int code)
 {
 #ifdef XXDEBUG_HAVE_EMUL
