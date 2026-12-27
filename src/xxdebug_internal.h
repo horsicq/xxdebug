@@ -91,5 +91,6 @@ xxdebug_status xxdebug_emul_dex_frame(void *state, size_t depth, xxdebug_dex_fra
 xxdebug_status xxdebug_emul_dex_set(void *state, size_t index, uint32_t word);
 xxdebug_status xxdebug_emul_dex_decode(void *state, uint64_t address, char *text, size_t size, uint32_t *length);
 xxdebug_status xxdebug_emul_fxsave(void *state, uint64_t tid, uint8_t bytes[512]);
+xxdebug_status xxdebug_kvm_fxsave(void *state, uint64_t tid, uint8_t bytes[512]);
 
 #endif

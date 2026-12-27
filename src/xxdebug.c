@@ -2108,6 +2108,7 @@ xxdebug_status xxdebug_get_x86_fxsave(xxdebug *debugger, uint64_t tid, uint8_t b
 #ifdef XXDEBUG_HAVE_EMUL
     if (debugger->backend == xxdebug_backend_emul()) return xxdebug_emul_fxsave(debugger->state, tid, bytes);
 #endif
+    if (debugger->backend == xxdebug_backend_kvm()) return xxdebug_kvm_fxsave(debugger->state, tid, bytes);
     return XXDEBUG_E_UNSUPPORTED;
 }
 
