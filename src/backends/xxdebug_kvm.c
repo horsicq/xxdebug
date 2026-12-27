@@ -129,7 +129,10 @@ typedef struct {
     size_t run_size, size, ram_size;
     unsigned base, entry, cs, ss, ds, ip, sp;
     struct kvm_regs regs;
-    uint32_t points[MAX_IMAGE], hit_id;
+    /* Like xxemul, keep independent IDs in insertion order. A loader
+     * stop and a user breakpoint can share the entry address. */
+    xxdebug_vec points;
+    uint32_t hit_id;
     uint64_t skip_pc;
     xxdebug_event_kind pending;
     int exit_code;
@@ -144,7 +147,7 @@ static void release(guest *g)
     if (g->ram) munmap(g->ram, g->ram_size);
     free(g->path);
     xxdebug *owner = g->owner;
-    *g = (guest){.owner = owner, .vm = -1, .cpu = -1};
+    *g = (guest){.owner = owner, .vm = -1, .cpu = -1, .points = g->points};
 }
 
 static xxdebug_status create(void **out, xxdebug *owner)
@@ -152,6 +155,7 @@ static xxdebug_status create(void **out, xxdebug *owner)
     guest *g = calloc(1, sizeof(*g));
     if (!g) return XXDEBUG_E_OUT_OF_MEMORY;
     g->owner = owner;
+    xxdebug_vec_init(&g->points, sizeof(xxdebug_breakpoint));
     g->vm = g->cpu = -1;
     *out = g;
     return XXDEBUG_OK;
@@ -159,8 +163,10 @@ static xxdebug_status create(void **out, xxdebug *owner)
 
 static void destroy(void *state)
 {
-    release(state);
-    free(state);
+    guest *g = state;
+    release(g);
+    xxdebug_vec_free(&g->points);
+    free(g);
 }
 
 static xxdebug_status os_error(guest *g)
@@ -209,27 +215,6 @@ static int init_cpu(guest *g, int kvm)
     return arm_step(g);
 }
 
-/* The core retains user breakpoints across launches. A new VM has a
- * fresh address index, so restore only enabled points in this image. */
-static xxdebug_status restore_points(guest *g)
-{
-    size_t count = 0;
-    xxdebug_status status = xxdebug_list_breakpoints(g->owner, NULL, 0, &count);
-    if (status != XXDEBUG_OK || !count) return status;
-    xxdebug_breakpoint *points = calloc(count, sizeof(*points));
-    if (!points) return XXDEBUG_E_OUT_OF_MEMORY;
-    status = xxdebug_list_breakpoints(g->owner, points, count, &count);
-    if (status == XXDEBUG_OK) {
-        for (size_t i = 0; i < count; ++i) {
-            const xxdebug_breakpoint *bp = &points[i];
-            if (bp->enabled && bp->type == XXDEBUG_BP_SOFTWARE && bp->address >= g->entry && bp->address < g->base + g->size)
-                g->points[bp->address - g->base] = bp->id;
-        }
-    }
-    free(points);
-    return status;
-}
-
 static xxdebug_status launch(void *state, const xxdebug_launch_options *opts)
 {
     guest *g = state;
@@ -271,8 +256,6 @@ static xxdebug_status launch(void *state, const xxdebug_launch_options *opts)
     if (result == XXDEBUG_OK && !(g->path = strdup(opts->path))) result = XXDEBUG_E_OUT_OF_MEMORY;
     if (result != XXDEBUG_OK) { release(g); return result; }
     memcpy(g->ram + g->base, image + (mz ? 64 : 0), g->size);
-    result = restore_points(g);
-    if (result != XXDEBUG_OK) { release(g); return result; }
     g->pending = XXDEBUG_EVENT_PROCESS_CREATED;
     return XXDEBUG_OK;
 }
@@ -294,7 +277,14 @@ static xxdebug_status resume(void *state, xxdebug_resume_mode mode, uint64_t tid
     for (unsigned i = 0; i < 64; ++i) {
         uint64_t pc = g->cs * 16 + g->regs.rip;
         if (pc < g->entry || pc >= g->base + g->size) return XXDEBUG_E_STATE;
-        uint32_t id = g->points[pc - g->base];
+        uint32_t id = 0;
+        for (size_t j = 0; j < g->points.count; ++j) {
+            const xxdebug_breakpoint *point = XXDEBUG_VEC_AT(&g->points, xxdebug_breakpoint, j);
+            if (point->address == pc) {
+                id = point->id;
+                break;
+            }
+        }
         /* Like xxemul, resume past the reported instruction even if the
          * user replaced its breakpoint while stopped. */
         if (id && pc != g->skip_pc) {
@@ -428,16 +418,29 @@ static xxdebug_status add_point(void *state, const xxdebug_breakpoint *bp)
     guest *g = state;
     if (!g->ram || bp->type != XXDEBUG_BP_SOFTWARE || bp->address < g->entry || bp->address >= g->base + g->size)
         return XXDEBUG_E_UNSUPPORTED;
-    g->points[bp->address - g->base] = bp->id;
+    for (size_t i = 0; i < g->points.count; ++i) {
+        xxdebug_breakpoint *point = XXDEBUG_VEC_AT(&g->points, xxdebug_breakpoint, i);
+        if (point->id == bp->id) {
+            *point = *bp;
+            return XXDEBUG_OK;
+        }
+    }
+    xxdebug_breakpoint *point = xxdebug_vec_push(&g->points);
+    if (!point) return XXDEBUG_E_OUT_OF_MEMORY;
+    *point = *bp;
     return XXDEBUG_OK;
 }
 
 static xxdebug_status remove_point(void *state, const xxdebug_breakpoint *bp)
 {
     guest *g = state;
-    if (bp->address >= g->base && bp->address - g->base < MAX_IMAGE && g->points[bp->address - g->base] == bp->id)
-        g->points[bp->address - g->base] = 0;
-    return XXDEBUG_OK;
+    for (size_t i = 0; i < g->points.count; ++i) {
+        if (XXDEBUG_VEC_AT(&g->points, xxdebug_breakpoint, i)->id == bp->id) {
+            xxdebug_vec_remove(&g->points, i);
+            return XXDEBUG_OK;
+        }
+    }
+    return XXDEBUG_E_NOT_FOUND;
 }
 
 const xxdebug_backend *xxdebug_backend_kvm(void)

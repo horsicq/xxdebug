@@ -1650,6 +1650,20 @@ static int translate(xxdebug *debugger, xxdebug_event *event)
                 /* Backend-owned breakpoint: IP already at the address. */
                 bp = bp_find_id(debugger, event->u.breakpoint.id, NULL);
                 if (bp != NULL) report_hit(debugger, bp, event);
+                /* A saved user point may have been restored after the loader
+                 * installed its one-shot entry stop. Both emulators skip this
+                 * address on resume. Account the user hit here, after removal
+                 * of the internal record, while preserving the initial stop. */
+                if (event->kind == XXDEBUG_EVENT_ENTRY_POINT && (debugger->backend->caps & XXDEBUG_CAP_EMULATED)) {
+                    for (size_t j = 0; j < debugger->breakpoints.count; ++j) {
+                        xxdebug_bp_entry *user = bp_at(debugger, j);
+                        if (!user->internal && user->pub.enabled && bp_is_execute(user->pub.type) && user->pub.address == event->address) {
+                            report_hit(debugger, user, event);
+                            debugger->skip_condition = 0;
+                            break;
+                        }
+                    }
+                }
                 debugger->user_step_pending = 0;
                 return 1;
             }
@@ -2689,6 +2703,18 @@ xxdebug_status xxdebug_edit_breakpoint(xxdebug *debugger, uint32_t id, xxdebug_b
         }
     }
     return status;
+}
+
+xxdebug_status xxdebug_restore_breakpoint_hits(xxdebug *debugger, uint32_t id, uint64_t hits)
+{
+    if (!debugger) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (debugger->target != XXDEBUG_TARGET_STOPPED) return XXDEBUG_E_STATE;
+    xxdebug_bp_entry *bp = bp_find_id(debugger, id, NULL);
+    if (!bp || bp->internal) return XXDEBUG_E_NOT_FOUND;
+    if (bp->pub.hit_count || (bp->policy.mode != XXDEBUG_BP_HIT_ALWAYS && hits >= bp->policy.count))
+        return XXDEBUG_E_INVALID_ARGUMENT;
+    bp->pub.hit_count = hits;
+    return XXDEBUG_OK;
 }
 
 xxdebug_status xxdebug_set_breakpoint_condition(xxdebug *debugger, uint32_t id, const char *text)

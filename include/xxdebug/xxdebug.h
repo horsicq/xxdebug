@@ -993,6 +993,9 @@ XXDEBUG_API xxdebug_status xxdebug_set_breakpoint_with_policy(xxdebug *debugger,
                                                               const xxdebug_bp_policy *policy, uint32_t *id);
 /* Internal entry-point records are not exposed; output is zero on failure. */
 XXDEBUG_API xxdebug_status xxdebug_get_breakpoint_policy(const xxdebug *debugger, uint32_t id, xxdebug_bp_policy *policy);
+/* Seed a newly restored user point on a stopped target. Never reset a live
+ * counter or resurrect a point whose hit policy has already expired. */
+XXDEBUG_API xxdebug_status xxdebug_restore_breakpoint_hits(xxdebug *debugger, uint32_t id, uint64_t hits);
 /* Explicit x86 encodings are available only on core-managed native x86
  * backends. DEFAULT preserves the backend's existing behavior. The mask
  * contains 1u << encoding; unsupported explicit choices never fall back.
