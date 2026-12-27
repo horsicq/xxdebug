@@ -78,6 +78,7 @@ set(_xxdebug_sources
     src/xxdebug_host.c
     src/xxdebug_condition.c
     src/backends/xxdebug_backends.c
+    src/backends/xxdebug_kvm.c
     src/backends/xxdebug_mem.c
 )
 if(XXDEBUG_WITH_EMUL)

@@ -9,13 +9,14 @@
  * The interface has two halves, both plain structs of function pointers:
  *
  *   xxdebug_backend    What a debugger engine implements (launch, wait for
- *                     an event, resume, memory, registers, ...). Four
+ *                     an event, resume, memory, registers, ...). Five
  *                     engines ship with the library:
  *                       - Windows Debug API     (x86 / x86-64, WOW64)
  *                       - Linux ptrace          (x86 / x86-64, 32-on-64)
  *                       - macOS Mach / ptrace   (ARM64 / ARM64e)
  *                       - xxemul emulator       (MS-DOS COM/MZ, PE32/PE64,
  *                                                ELF32/ELF64 on any host)
+ *                       - KVM test guest       (Linux x86-64, fixed COM tests)
  *                     A caller may supply its own backend as well.
  *
  *   xxdebug_callbacks  What the client implements to observe debug events
@@ -732,6 +733,10 @@ XXDEBUG_API int xxdebug_probe_macho_entry(const void *prefix, size_t prefix_size
 /* Optional runtime detail for the currently delivered emulator exception.
  * Borrowed until resume or teardown. NULL for other stops and backends. */
 XXDEBUG_API const char *xxdebug_emulator_error(const xxdebug *debugger);
+/* Linux x86-64 KVM sandbox, limited to built-in real-mode test images.
+ * A non-NULL backend indicates build support. Launch checks device access. */
+XXDEBUG_API const xxdebug_backend *xxdebug_backend_kvm(void);
+XXDEBUG_API int xxdebug_kvm_test_image(const void *data, size_t size);
 XXDEBUG_API const xxdebug_backend *xxdebug_backend_emul(void);
 /* The native engine of this host (Windows, Linux, or macOS ARM64), or NULL. */
 XXDEBUG_API const xxdebug_backend *xxdebug_backend_native(void);

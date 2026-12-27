@@ -10,6 +10,24 @@ An abstract debugger interface in C11, with native and emulated engines:
 | `xxdebug_backend_linux()` (ptrace) | ELF32, ELF64 (32-bit on x86-64 hosts too) | Linux x86 / x86-64 |
 | `xxdebug_backend_macos()` (Mach / ptrace) | Mach-O ARM64 and ARM64e | macOS Apple Silicon |
 | `xxdebug_backend_emul()` (xxemul) | MS-DOS COM/MZ, PE32, PE64, ELF32, ELF64 | any |
+| `xxdebug_backend_kvm()` | Fixed x86-16 test guests | Linux x86-64 |
+
+## KVM test guests
+
+On Linux x86-64 with the KVM headers installed, `xxdebug_backend_kvm()`
+uses the standard KVM API on Intel and AMD hosts. Launch requires read/write
+access to `/dev/kvm` and KVM guest single stepping. Other builds return NULL.
+The API accepts only the two exact COM images described in
+`src/backends/xxdebug_kvm.c`. The loader checks the bytes again before creating
+the VM. A filename or extension alone cannot enable execution.
+
+In CXDebugger open a supported COM and select **KVM (x86 test)** in the
+project dialog. The other engines remain available. The guest has one vCPU,
+64 KiB of private RAM, zero segment bases, IP 0100 and SP FFFE. Its final
+INT 20h is handled as successful completion. The example uses no DOS services.
+Register and memory views are read-only. Execution breakpoints are checked
+at instruction boundaries without modifying guest memory. There is no host
+attach, disk, guest OS, device model or arbitrary program loader.
 
 ## Layout
 
