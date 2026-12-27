@@ -1078,6 +1078,11 @@ int xxdebug_emul_pe_callback_return(void *state, uint64_t *pc, uint64_t *sp)
 
 const char *xxdebug_emul_loader_operation(void *state, uint64_t address)
 {
+#if XXEMUL_ENABLE_ELF
+    emul_state *elf = (emul_state *)state;
+    if (elf && (elf->format == XXDEBUG_FORMAT_ELF32 || elf->format == XXDEBUG_FORMAT_ELF64) &&
+        xxemul_elf_primary_is_dispatch(elf->emu, address)) return "<ELF loader>";
+#endif
 #if XXEMUL_ENABLE_WINDOWS
     emul_state *st = (emul_state *)state;
     if (st && (st->format == XXDEBUG_FORMAT_PE32 || st->format == XXDEBUG_FORMAT_PE64))
