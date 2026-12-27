@@ -1069,6 +1069,14 @@ XXDEBUG_API const char *xxdebug_symbol_name(xxdebug *debugger, uint64_t address)
 /* Retain module!function qualification when supplied by the backend. */
 XXDEBUG_API const char *xxdebug_symbol_qualified_name(xxdebug *debugger, uint64_t address);
 
+/* Host CPU flags are advertised capabilities, not a VM readiness test.
+ * Linux device checks use stat/access only. No target is required. */
+typedef struct xxdebug_host_info {
+    char vendor[13], brand[49];
+    int vmx, svm, kvm_device, kvm_access;
+} xxdebug_host_info;
+XXDEBUG_API void xxdebug_get_host_info(xxdebug_host_info *info);
+
 /* Strings and diagnostics. */
 XXDEBUG_API const char *xxdebug_status_string(xxdebug_status status);
 XXDEBUG_API const char *xxdebug_event_name(xxdebug_event_kind kind);
