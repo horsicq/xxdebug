@@ -67,6 +67,7 @@ typedef struct lx_thread {
     xxdebug_step_sample sample; /* belongs to this TID until its stop is decoded */
     int monitored;
     int stepping;          /* last resumed with PTRACE_SINGLESTEP */
+    uint64_t exec_ip;      /* actual initial PC until the first stop after exec */
     int exit_reported; /* PTRACE_EVENT_EXIT already delivered */
     int zombie;            /* exiting; only its exit status is left */
     int deliver_signal;    /* signal to pass on the next resume */
@@ -1409,7 +1410,11 @@ static int lx_decode(lx_state *st, pid_t tid, int status, xxdebug_event *event)
     if (!WIFSTOPPED(status) || t == NULL) return 0;
     t->stopped = 1;
     int was_stepping = t->stepping;
-    if (WSTOPSIG(status) != SIGSTOP || t->sigstops_expected == 0) t->stepping = 0;
+    uint64_t exec_ip = t->exec_ip;
+    if (WSTOPSIG(status) != SIGSTOP || t->sigstops_expected == 0) {
+        t->stepping = 0;
+        t->exec_ip = 0;
+    }
     sig = WSTOPSIG(status);
     ptrace_event = status >> 16;
 
@@ -1491,7 +1496,11 @@ static int lx_decode(lx_state *st, pid_t tid, int status, xxdebug_event *event)
             else ++i;
         }
         t = lx_add(st, st->pid);
-        if (t != NULL) t->stopped = 1;
+        if (t != NULL) {
+            t->stopped = 1;
+            /* For dynamically linked ELF this is the interpreter, not st->entry. */
+            lx_fill_regs_ip(st, st->pid, &t->exec_ip);
+        }
         lx_open_mem(st);
         lx_refresh_image(st);
         if (st->monitor & PTRACE_O_TRACESYSGOOD) lx_scan_images(st, NULL);
@@ -1556,6 +1565,16 @@ static int lx_decode(lx_state *st, pid_t tid, int status, xxdebug_event *event)
             if (registered) return registered > 0 ? 0 : -1;
         }
         if (have_info && (info.si_code == SI_KERNEL || info.si_code == TRAP_BRKPT)) {
+            /* PTRACE_EVENT_EXEC precedes syscall exit. On x86 the first
+             * step may finish execve without executing any user code.
+             * Retry only that stop, never a trap from the first instruction
+             * (which advances IP) or a real single-step back to the same IP. */
+            if (was_stepping && exec_ip && ip == exec_ip && info.si_code == TRAP_BRKPT) {
+                if (ptrace(PTRACE_SINGLESTEP, tid, NULL, NULL) < 0) return -1;
+                t->stopped = 0;
+                t->stepping = 1;
+                return 0;
+            }
             /* Linux can report a completed syscall step as TRAP_BRKPT.
              * Check the instruction ending at IP before classifying it as
              * ICEBP. Neither F1 nor an INT3 encoding ends in 05 or 80. */
