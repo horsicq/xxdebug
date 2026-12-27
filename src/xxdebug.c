@@ -80,6 +80,8 @@ struct xxdebug {
     xxdebug_vec breakpoints; /* xxdebug_bp_entry */
     uint32_t next_id;
     uint32_t entry_bp_id;
+    xxdebug_heap_observer heap_observer;
+    void *heap_user;
     int break_on_entry;
     int attached;
     int last_was_exception;
@@ -443,7 +445,7 @@ static xxdebug_status sw_arm(xxdebug *d, xxdebug_bp_entry *bp)
     bp->patch_lost = 0;
 #ifdef XXDEBUG_HAVE_LINUX
     bp->file_inode = 0;
-    if (!bp->internal && d->backend == xxdebug_backend_linux())
+    if (bp->internal != 1 && d->backend == xxdebug_backend_linux())
         (void)xxdebug_linux_file_ranges(d->state, remember_file, bp);
 #endif
     return status;
@@ -847,6 +849,29 @@ static xxdebug_status bp_add(xxdebug *debugger, xxdebug_bp_type type, uint64_t a
     return XXDEBUG_OK;
 }
 
+void xxdebug_set_heap_observer(xxdebug *d, xxdebug_heap_observer observer, void *user)
+{
+    if (!d) return;
+    d->heap_observer = observer;
+    d->heap_user = user;
+}
+
+xxdebug_status xxdebug_heap_stop(xxdebug *d, uint64_t address, uint32_t pointer_width, uint32_t *id)
+{
+    if (!d || !id || !address || !d->heap_observer || d->target != XXDEBUG_TARGET_STOPPED) return XXDEBUG_E_STATE;
+#ifdef XXDEBUG_HAVE_LINUX
+    if (d->backend == xxdebug_backend_linux() && d->mode == XXDEBUG_MODE_X86_64) {
+        xxdebug_bp_policy policy = {0, 0};
+        if (pointer_width && pointer_width != 8) return XXDEBUG_E_INVALID_ARGUMENT;
+        return bp_add(d, pointer_width ? XXDEBUG_BP_HW_WRITE : XXDEBUG_BP_SOFTWARE, address,
+                      pointer_width ? pointer_width : 1, 0, &policy, XXDEBUG_SW_DEFAULT, 2, id);
+    }
+#else
+    (void)pointer_width;
+#endif
+    return XXDEBUG_E_UNSUPPORTED;
+}
+
 static xxdebug_status bp_delete(xxdebug *debugger, uint32_t id)
 {
     size_t index;
@@ -966,6 +991,8 @@ static void reset_target(xxdebug *debugger)
     debugger->current_tid = 0;
     debugger->mode = XXDEBUG_MODE_UNKNOWN;
     debugger->entry_bp_id = 0;
+    debugger->heap_observer = NULL;
+    debugger->heap_user = NULL;
     debugger->stepover_active = 0;
     debugger->user_step_pending = 0;
     debugger->last_was_exception = 0;
@@ -1029,6 +1056,15 @@ xxdebug_status xxdebug_detach(xxdebug *debugger)
     if (debugger == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
     if (debugger->backend->detach == NULL) return XXDEBUG_E_UNSUPPORTED;
     if (debugger->target != XXDEBUG_TARGET_STOPPED) return XXDEBUG_E_STATE;
+#ifdef XXDEBUG_HAVE_LINUX
+    if (debugger->heap_observer && debugger->backend == xxdebug_backend_linux()) {
+        for (i = 0; i < debugger->breakpoints.count; ++i) {
+            xxdebug_bp_entry *bp = bp_at(debugger, i);
+            if (bp->internal == 2 && bp->pub.type == XXDEBUG_BP_SOFTWARE && bp->inserted && bp->width == 1 &&
+                !xxdebug_linux_retire_heap_stop(debugger->state, bp->pub.address)) return XXDEBUG_E_OS;
+        }
+    }
+#endif
     for (i = 0; i < debugger->breakpoints.count; ++i) {
         xxdebug_bp_entry *bp = bp_at(debugger, i);
         if (bp->backend_owned) continue;
@@ -1574,7 +1610,30 @@ static int translate(xxdebug *debugger, xxdebug_event *event)
                 event->kind = XXDEBUG_EVENT_BREAKPOINT;
                 event->address = bp->pub.address;
                 memset(&event->u, 0, sizeof(event->u));
-                report_hit(debugger, bp, event);
+                if (!debugger->heap_observer && bp->internal != 2) {
+                    report_hit(debugger, bp, event);
+                    debugger->user_step_pending = 0;
+                    return 1;
+                }
+                /* An allocator stop can share a site with a user breakpoint.
+                 * The callback can resize the vector, so retain only IDs. */
+                uint32_t service = 0, ordinary = 0;
+                for (size_t j = 0; j < debugger->breakpoints.count; ++j) {
+                    xxdebug_bp_entry *other = bp_at(debugger, j);
+                    if (other->pub.address != event->address || !other->inserted ||
+                        !other->pub.enabled || other->pub.type != XXDEBUG_BP_SOFTWARE) continue;
+                    if (other->internal == 2) service = other->pub.id;
+                    else if (!ordinary) ordinary = other->pub.id;
+                }
+                int ok = !service || (debugger->heap_observer &&
+                    debugger->heap_observer(debugger->heap_user, debugger, service, event->tid));
+                bp = ordinary ? bp_find_id(debugger, ordinary, NULL) : NULL;
+                if (bp) report_hit(debugger, bp, event);
+                else debugger->skip_condition = ok;
+                if (!ok) {
+                    debugger->skip_condition = 0;
+                    strcpy(debugger->condition_error, "Cannot update heap watchpoint");
+                }
                 debugger->user_step_pending = 0;
                 return 1;
             }
@@ -1705,7 +1764,11 @@ static int translate(xxdebug *debugger, xxdebug_event *event)
                     }
                     debugger->user_step_pending = 0;
                     debugger->stepover_active = 0;
-                    report_hit(debugger, bp, event);
+                    if (bp->internal == 2) {
+                        if (debugger->heap_observer && debugger->heap_observer(debugger->heap_user, debugger, bp->pub.id, event->tid))
+                            debugger->skip_condition = 1;
+                        else strcpy(debugger->condition_error, "Cannot update heap pointer watch");
+                    } else report_hit(debugger, bp, event);
                     return 1;
                 }
             }
@@ -2771,11 +2834,20 @@ const char *xxdebug_condition_error(const xxdebug *debugger)
     return debugger && debugger->condition_error[0] ? debugger->condition_error : NULL;
 }
 
+xxdebug_status xxdebug_remove_heap_stop(xxdebug *d, uint32_t id)
+{
+    if (!d || d->target != XXDEBUG_TARGET_STOPPED) return XXDEBUG_E_STATE;
+    xxdebug_bp_entry *bp = bp_find_id(d, id, NULL);
+    if (!bp || bp->internal != 2) return XXDEBUG_E_NOT_FOUND;
+    return bp_delete(d, id);
+}
+
 xxdebug_status xxdebug_remove_breakpoint(xxdebug *debugger, uint32_t id)
 {
     if (debugger == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
     if (debugger->target == XXDEBUG_TARGET_RUNNING) return XXDEBUG_E_STATE;
-    if (id == debugger->entry_bp_id) return XXDEBUG_E_NOT_FOUND;
+    xxdebug_bp_entry *bp = bp_find_id(debugger, id, NULL);
+    if (!bp || bp->internal) return XXDEBUG_E_NOT_FOUND;
     return bp_delete(debugger, id);
 }
 

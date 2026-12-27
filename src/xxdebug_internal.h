@@ -21,6 +21,7 @@ typedef struct xxdebug_step_sample {
 
 struct xxpage_plan;
 int xxdebug_monitor_pages(xxdebug *d, uint64_t base, uint64_t size, struct xxpage_plan *plan, xxdebug_page_info *info, xxdebug_page_issue *issue);
+int xxdebug_linux_retire_heap_stop(void *state, uint64_t address);
 int xxdebug_linux_page_mode(void *state, xxdebug_page_info *info, xxdebug_page_issue *issue);
 xxdebug_page_stats xxdebug_linux_page_stats(const void *state);
 void xxdebug_monitor_capture(xxdebug *d, uint64_t tid, xxdebug_step_sample *sample);

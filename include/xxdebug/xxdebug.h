@@ -816,6 +816,14 @@ XXDEBUG_API int xxdebug_uses_page_breakpoints(const xxdebug *debugger);
 XXDEBUG_API int xxdebug_is_monitoring_steps(const xxdebug *debugger);
 XXDEBUG_API int xxdebug_has_exited(const xxdebug *debugger);
 /* Optional native Linux monitoring. Takes effect on the next resume. */
+/* Native Linux heap tracking. The observer runs on the stopped owner
+ * thread, may update watchpoints, and returns zero on failure. Clear it
+ * before releasing user storage. Internal stops never consume user hits. */
+typedef int (*xxdebug_heap_observer)(void *user, xxdebug *d, uint32_t id, uint64_t tid);
+XXDEBUG_API void xxdebug_set_heap_observer(xxdebug *d, xxdebug_heap_observer observer, void *user);
+XXDEBUG_API xxdebug_status xxdebug_remove_heap_stop(xxdebug *d, uint32_t id);
+XXDEBUG_API xxdebug_status xxdebug_heap_stop(xxdebug *d, uint64_t address, uint32_t pointer_width, uint32_t *id);
+
 XXDEBUG_API void xxdebug_set_linux_events(xxdebug *debugger, int forks, int modules, int exits);
 /* Enumerate the current Linux shared images without changing the event baseline.
  * Paths are borrowed for the callback. Returns zero if the scan failed. */

@@ -60,6 +60,7 @@
 typedef struct lx_thread {
     pid_t tid;
     int stopped;     /* currently in a ptrace stop */
+    int allocator_stop; /* rewound an internal INT3 before detach */
     int has_pending; /* queued status not reported yet */
     int pending_status;
     int sigstops_expected; /* SIGSTOPs we sent and must swallow */
@@ -824,19 +825,46 @@ static int lx_guard_contains(const lx_state *st, uint64_t address)
     return 0;
 }
 
+/* The event loop normally rewinds an INT3 before resuming the thread.
+ * At detach a sibling may still have its raw, unreported allocator trap. */
+int xxdebug_linux_retire_heap_stop(void *state, uint64_t address)
+{
+    lx_state *st = state;
+    for (size_t i = 0; i < st->threads.count; ++i) {
+        lx_thread *t = XXDEBUG_VEC_AT(&st->threads, lx_thread, i);
+        if (!t->has_pending || t->zombie || !WIFSTOPPED(t->pending_status) ||
+            WSTOPSIG(t->pending_status) != SIGTRAP || (t->pending_status >> 16)) continue;
+        siginfo_t info;
+        if (ptrace(PTRACE_GETSIGINFO, t->tid, NULL, &info) < 0 ||
+            (info.si_code != SI_KERNEL && info.si_code != TRAP_BRKPT)) continue;
+        xxdebug_x86_regs regs;
+        if (xxdebug_get_regs(st->owner, t->tid, &regs) != XXDEBUG_OK) return 0;
+        if (regs.pc != address + 1) continue;
+        regs.pc = address;
+        if (xxdebug_set_regs(st->owner, t->tid, &regs) != XXDEBUG_OK) return 0;
+        t->has_pending = 0;
+        t->allocator_stop = 1;
+    }
+    return 1;
+}
+
 /* A sibling may reach its own page fault before our all-stop SIGSTOP
  * arrives. Restoring the page suppresses that fault, but simply detaching
  * would let the queued SIGSTOP suspend the whole untraced process.
  * Consume only a thread-directed stop sent by this debugger. Do not send
  * SIGCONT to the group: it could override an independent job-control stop. */
-static int lx_drain_page_stop(lx_state *st, lx_thread *t)
+static int lx_drain_debugger_stop(lx_state *st, lx_thread *t)
 {
 #ifdef PTRACE_PEEKSIGINFO
-    if (!st->service || !t->sigstops_expected || t->zombie || !t->stopped) return 1;
+    if (!t->sigstops_expected || t->zombie || !t->stopped) return 1;
     int syscall_stop = t->has_pending && WIFSTOPPED(t->pending_status) &&
                        WSTOPSIG(t->pending_status) == (SIGTRAP | 0x80);
     siginfo_t info;
-    if (!syscall_stop && (t->has_pending || ptrace(PTRACE_GETSIGINFO, t->tid, NULL, &info) < 0 ||
+    /* The event loop may already have reported this hardware trap.
+     * Its has_pending flag then no longer describes the kernel stop. */
+    int watch_stop = ptrace(PTRACE_GETSIGINFO, t->tid, NULL, &info) == 0 &&
+                     info.si_signo == SIGTRAP && info.si_code == TRAP_HWBKPT;
+    if (!syscall_stop && !watch_stop && !t->allocator_stop && (!st->service || t->has_pending || ptrace(PTRACE_GETSIGINFO, t->tid, NULL, &info) < 0 ||
         info.si_signo != SIGSEGV || info.si_code != SEGV_ACCERR ||
         !lx_guard_contains(st, (uintptr_t)info.si_addr))) return 1;
 
@@ -875,7 +903,7 @@ static xxdebug_status lx_detach(void *state)
 
     if (!lx_restore_guard(st)) return os_fail(st);
     for (i = 0; i < st->threads.count; ++i) {
-        if (!lx_drain_page_stop(st, XXDEBUG_VEC_AT(&st->threads, lx_thread, i))) return os_fail(st);
+        if (!lx_drain_debugger_stop(st, XXDEBUG_VEC_AT(&st->threads, lx_thread, i))) return os_fail(st);
     }
     for (i = 0; i < st->threads.count; ++i) {
         lx_thread *t = XXDEBUG_VEC_AT(&st->threads, lx_thread, i);
