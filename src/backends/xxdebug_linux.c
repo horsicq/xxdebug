@@ -900,6 +900,7 @@ static xxdebug_status lx_detach(void *state)
 {
     lx_state *st = (lx_state *)state;
     size_t i;
+    int failure = 0;
 
     if (!lx_restore_guard(st)) return os_fail(st);
     for (i = 0; i < st->threads.count; ++i) {
@@ -914,7 +915,13 @@ static xxdebug_status lx_detach(void *state)
             unsigned long child = 0;
             lx_detach_fork(st, t->tid, &child);
         }
-        ptrace(PTRACE_DETACH, t->tid, NULL, (void *)(long)sig);
+        /* Detach every thread best-effort, but never hide a real kernel error.
+         * The caller can still terminate the launched target on failure. */
+        if (ptrace(PTRACE_DETACH, t->tid, NULL, (void *)(long)sig) < 0 && errno != ESRCH && !failure) failure = errno;
+    }
+    if (failure) {
+        errno = failure;
+        return os_fail(st);
     }
     lx_reset(st);
     return XXDEBUG_OK;

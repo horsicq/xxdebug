@@ -30,6 +30,8 @@
 #define EMUL_PID UINT64_C(1)
 #define EMUL_TID UINT64_C(1)
 #define EMUL_DEFAULT_SLICE UINT64_C(20000)
+#define EMUL_WRITTEN_CAPACITY ((size_t)1u << 16)
+#define EMUL_WRITTEN_SKIP_MAX 256u
 
 typedef enum emul_phase {
     EMUL_IDLE = 0, /* nothing loaded */
@@ -75,6 +77,12 @@ typedef struct emul_state {
     int at_start;      /* nothing executed yet: entry bp may hit */
     volatile int break_requested;
     xxdebug_vec bps; /* emul_bp */
+    int written_tracking;
+    unsigned written_skip_count;
+    uint64_t written_skip_start[EMUL_WRITTEN_SKIP_MAX];
+    uint64_t written_skip_end[EMUL_WRITTEN_SKIP_MAX];
+    uint64_t *written_pages; /* open-addressed set of page numbers + 1 */
+    size_t written_count;
     /* Output captured during the current step. */
     char *out_data;
     size_t out_size;
@@ -359,11 +367,60 @@ static void emul_output(void *context, int stream, const void *bytes, size_t siz
     st->out_stream = stream;
 }
 
+static void emul_written_add(emul_state *st, uint64_t page)
+{
+    size_t slot, probes;
+    if (!st->written_pages || st->written_count >= EMUL_WRITTEN_CAPACITY * 3u / 4u) return;
+    slot = (size_t)(page & (EMUL_WRITTEN_CAPACITY - 1u));
+    for (probes = 0u; probes < EMUL_WRITTEN_CAPACITY; ++probes) {
+        uint64_t value = st->written_pages[slot];
+        if (!value) {
+            st->written_pages[slot] = page + 1u;
+            ++st->written_count;
+            return;
+        }
+        if (value == page + 1u) return;
+        slot = (slot + 1u) & (EMUL_WRITTEN_CAPACITY - 1u);
+    }
+}
+
+static int emul_written_has(const emul_state *st, uint64_t page)
+{
+    size_t slot, probes;
+    if (!st->written_pages) return 0;
+    slot = (size_t)(page & (EMUL_WRITTEN_CAPACITY - 1u));
+    for (probes = 0u; probes < EMUL_WRITTEN_CAPACITY; ++probes) {
+        uint64_t value = st->written_pages[slot];
+        if (!value) return 0;
+        if (value == page + 1u) return 1;
+        slot = (slot + 1u) & (EMUL_WRITTEN_CAPACITY - 1u);
+    }
+    return 0;
+}
+
+static int emul_written_skipped(const emul_state *st, uint64_t address)
+{
+    unsigned i;
+    for (i = 0u; i < st->written_skip_count; ++i) {
+        if (address >= st->written_skip_start[i] && address - st->written_skip_start[i] < st->written_skip_end[i] - st->written_skip_start[i]) return 1;
+    }
+    return 0;
+}
+
 static void emul_memory_hook(void *context, uint64_t address, size_t size, int is_write)
 {
     emul_state *st = (emul_state *)context;
     size_t i;
 
+    if (size && is_write && st->written_tracking) {
+        uint64_t page = address >> 12u;
+        uint64_t last = (size - 1u > UINT64_MAX - address ? UINT64_MAX : address + size - 1u) >> 12u;
+        for (;;) {
+            emul_written_add(st, page);
+            if (page == last) break;
+            ++page;
+        }
+    }
     if (st->watch_hit || !size) return;
     for (i = 0; i < st->bps.count; ++i) {
         const xxdebug_breakpoint *bp = &XXDEBUG_VEC_AT(&st->bps, emul_bp, i)->bp;
@@ -474,6 +531,7 @@ static void emul_close(void *state)
     if (st == NULL) return;
     emul_unload(st);
     xxdebug_vec_free(&st->bps);
+    free(st->written_pages);
     free(st->out_data);
     free(st->out_report);
     free(st);
@@ -490,6 +548,8 @@ static void emul_ready(emul_state *st, const xxdebug_launch_options *opts, xxdeb
     st->break_requested = 0;
     st->out_size = 0;
     st->pending_valid = 0;
+    if (st->written_pages) memset(st->written_pages, 0, EMUL_WRITTEN_CAPACITY * sizeof(*st->written_pages));
+    st->written_count = 0u;
     st->phase = EMUL_CREATED;
 }
 
@@ -640,8 +700,10 @@ static const emul_bp *emul_exec_bp_at(emul_state *st, uint64_t address)
 
     for (i = 0; i < st->bps.count; ++i) {
         const emul_bp *bp = XXDEBUG_VEC_AT(&st->bps, emul_bp, i);
-        if (bp->bp.enabled && bp->bp.address == address &&
-            (bp->bp.type == XXDEBUG_BP_SOFTWARE || bp->bp.type == XXDEBUG_BP_HW_EXECUTE || bp->bp.type == XXDEBUG_BP_HIDDEN)) {
+        int written = bp->bp.type == XXDEBUG_BP_EXECUTE_WRITTEN;
+        int ordinary = bp->bp.type == XXDEBUG_BP_SOFTWARE || bp->bp.type == XXDEBUG_BP_HW_EXECUTE || bp->bp.type == XXDEBUG_BP_HIDDEN;
+        if (bp->bp.enabled &&
+            ((written && emul_written_has(st, address >> 12u) && !emul_written_skipped(st, address)) || (!written && ordinary && bp->bp.address == address))) {
 #if XXEMUL_ENABLE_ELF
             /* A constructor may invoke the export, or even share its PC.
              * Keep explicit user stops independent of the loader phase. */
@@ -740,6 +802,8 @@ static int emul_try_exec(emul_state *st, xxdebug_event *event)
     st->mode = emul_mode(successor);
     st->format = (st->mode == XXDEBUG_MODE_X86_64 || st->mode == XXDEBUG_MODE_ARM64) ? XXDEBUG_FORMAT_ELF64 : XXDEBUG_FORMAT_ELF32;
     emul_install_hooks(st);
+    if (st->written_pages) memset(st->written_pages, 0, EMUL_WRITTEN_CAPACITY * sizeof(*st->written_pages));
+    st->written_count = 0u;
     /* Hidden checks belong to the old address space. The core keeps their
      * public entries disabled when it translates this exec notification. */
     for (size_t i = 0; i < st->bps.count;) {
@@ -1123,6 +1187,27 @@ uint64_t xxdebug_emul_range_end(void *state, uint64_t address, int code)
     uint64_t base = xxemul_get_region_address(st->emu);
     uint64_t size = xxemul_get_region_size(st->emu);
     return size <= UINT64_MAX - base && address >= base && address - base < size ? base + size : 0;
+}
+
+xxdebug_status xxdebug_emul_set_written_skip(void *state, uint64_t start, uint64_t end)
+{
+    emul_state *st = (emul_state *)state;
+    if (!st) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (end <= start) return XXDEBUG_OK;
+    if (st->written_skip_count >= EMUL_WRITTEN_SKIP_MAX) return XXDEBUG_E_UNSUPPORTED;
+    st->written_skip_start[st->written_skip_count] = start;
+    st->written_skip_end[st->written_skip_count] = end;
+    ++st->written_skip_count;
+    return XXDEBUG_OK;
+}
+
+xxdebug_status xxdebug_emul_reset_written_pages(void *state)
+{
+    emul_state *st = (emul_state *)state;
+    if (!st) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (st->written_pages) memset(st->written_pages, 0, EMUL_WRITTEN_CAPACITY * sizeof(*st->written_pages));
+    st->written_count = 0u;
+    return XXDEBUG_OK;
 }
 
 uint64_t xxdebug_emul_flat_memory_size(void *state)
@@ -1763,6 +1848,17 @@ static xxdebug_status emul_set_breakpoint(void *state, const xxdebug_breakpoint 
     }
     emul_bp *slot;
 
+    if (bp->type == XXDEBUG_BP_EXECUTE_WRITTEN && !st->written_tracking) {
+        if (!st->written_pages) {
+            st->written_pages = (uint64_t *)calloc(EMUL_WRITTEN_CAPACITY, sizeof(*st->written_pages));
+            if (!st->written_pages) return XXDEBUG_E_OUT_OF_MEMORY;
+        } else {
+            memset(st->written_pages, 0, EMUL_WRITTEN_CAPACITY * sizeof(*st->written_pages));
+        }
+        st->written_count = 0u;
+        st->written_skip_count = 0u;
+        st->written_tracking = 1;
+    }
     for (i = 0; i < st->bps.count; ++i) {
         slot = XXDEBUG_VEC_AT(&st->bps, emul_bp, i);
         if (slot->bp.id == bp->id) {
@@ -1948,6 +2044,17 @@ xxdebug_status xxdebug_emul_set_windows_native_dlls(void *state, const char *con
     memcpy(st->native_dlls, copied, sizeof(copied));
     st->native_dll_count = count;
     return XXDEBUG_OK;
+}
+xxdebug_status xxdebug_emul_get_windows_teb(void *state, uint64_t *address)
+{
+    emul_state *st = (emul_state *)state;
+    xxemul_status status;
+    if (!st || !address) return XXDEBUG_E_INVALID_ARGUMENT;
+    *address = 0;
+    if (!st->emu || st->phase == EMUL_IDLE || st->phase == EMUL_DONE) return XXDEBUG_E_STATE;
+    status = xxemul_get_windows_teb(st->emu, address);
+    if (status == XXEMUL_STATUS_UNSUPPORTED_IMAGE) return XXDEBUG_E_UNSUPPORTED;
+    return from_emul_status(status);
 }
 xxdebug_status xxdebug_emul_set_windows_activation_context(void *state, int enabled)
 {

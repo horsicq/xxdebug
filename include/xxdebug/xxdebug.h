@@ -87,6 +87,7 @@ typedef int32_t xxdebug_status;
 #define XXDEBUG_E_NO_COMMAND_LINE (-13) /* format has no guest argument interface */
 
 #define XXDEBUG_INFINITE UINT32_C(0xFFFFFFFF)
+#define XXDEBUG_POLL_INTERVAL_MS UINT32_C(200)
 
 /* ------------------------------------------------------------------------ */
 /*  Target description                                                      */
@@ -353,6 +354,9 @@ typedef uint32_t xxdebug_bp_type;
 #define XXDEBUG_BP_MEMORY_READ UINT32_C(12)
 #define XXDEBUG_BP_MEMORY_WRITE UINT32_C(13)
 #define XXDEBUG_BP_MEMORY_ACCESS UINT32_C(14)
+/* Emulator-only execution stop on the first instruction reached in a page
+ * written by the guest. Address is ignored; size follows execute aliases. */
+#define XXDEBUG_BP_EXECUTE_WRITTEN UINT32_C(15)
 
 /* sizes is the OR of literal supported byte counts: 1 | 2 | 4 | 8.
  * aligned means that data addresses must be naturally aligned to size. */
@@ -757,6 +761,9 @@ XXDEBUG_API xxdebug_status xxdebug_launch(xxdebug *debugger, const xxdebug_launc
  * require genuine guest images; empty selection restores the default policy.
  * Names are copied. Native backends return UNSUPPORTED. No launch ABI change. */
 XXDEBUG_API xxdebug_status xxdebug_set_windows_native_dlls(xxdebug *debugger, const char *const *names, size_t count);
+/* Current Windows thread-environment block in the built-in emulator.
+ * Other backends and non-Windows guests return UNSUPPORTED. */
+XXDEBUG_API xxdebug_status xxdebug_get_windows_teb(xxdebug *debugger, uint64_t *address);
 /** Enable/unset the emulator's default EXE activation profile before launch.
  * Other backends/builds return UNSUPPORTED; launch/vtable ABI is unchanged. */
 XXDEBUG_API xxdebug_status xxdebug_set_windows_activation_context(xxdebug *debugger, int enabled);
@@ -782,6 +789,14 @@ XXDEBUG_API xxdebug_status xxdebug_run(xxdebug *debugger);
  * trapping again.
  */
 XXDEBUG_API xxdebug_status xxdebug_wait_event(xxdebug *debugger, xxdebug_event *event, uint32_t timeout_ms);
+/* With an infinite wait, invoke poll on the waiting thread after each bounded
+ * no-event interval. The instruction count is zero because the generic core
+ * cannot observe backend execution counts. A nonzero return cancels the wait
+ * with XXDEBUG_E_TIMEOUT; the target remains running for the caller to stop.
+ * Events already available are returned before polling. NULL restores ordinary
+ * event-driven infinite waits. Finite waits retain their existing behavior. */
+typedef int (*xxdebug_poll_fn)(void *context, uint64_t instructions);
+XXDEBUG_API xxdebug_status xxdebug_set_poll(xxdebug *debugger, xxdebug_poll_fn poll, void *context);
 XXDEBUG_API xxdebug_status xxdebug_continue(xxdebug *debugger, int pass_exception);
 XXDEBUG_API xxdebug_status xxdebug_step(xxdebug *debugger, uint64_t tid);
 /* Asynchronous interrupt; safe from any thread. Produces BREAK_IN. */
@@ -872,6 +887,13 @@ XXDEBUG_API xxdebug_status xxdebug_set_mips64_regs(xxdebug *debugger, uint64_t t
 /* Exclusive end of the emulated range containing address, or zero when
  * unknown. For managed code the range is limited to the current method. */
 XXDEBUG_API uint64_t xxdebug_emulated_range_end(xxdebug *debugger, uint64_t address, int code);
+/* Exclude [start, end) from written-page execution stops. At most 256 ranges
+ * may be retained; an empty range is ignored. Only the built-in emulator
+ * supports this operation. Other backends return XXDEBUG_E_UNSUPPORTED. */
+XXDEBUG_API xxdebug_status xxdebug_set_written_skip(xxdebug *debugger, uint64_t start, uint64_t end);
+/* Clear all recorded guest writes while keeping written-page breakpoints and
+ * skip ranges installed. Only the built-in emulator supports this operation. */
+XXDEBUG_API xxdebug_status xxdebug_reset_written_pages(xxdebug *debugger);
 
 /* Exclusive end of a known zero-based emulated address space. Zero means
  * no bound is known. A nonzero value does not guarantee read permissions. */

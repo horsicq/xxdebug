@@ -795,6 +795,99 @@ done:
 
 /* ------------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------------ */
+/*  Emulated written-page execution filtering                               */
+/* ------------------------------------------------------------------------ */
+
+static int make_written_fixture(char *path, size_t capacity)
+{
+    uint8_t image[0x1007];
+    FILE *file;
+    int ok;
+    snprintf(path, capacity, "xxdebug-written-pages.com");
+    memset(image, 0x90, sizeof(image));
+    /* mov word ptr [10ff],9090: one guest write crosses 923f/9240. */
+    memcpy(image, "\xc7\x06\xff\x10\x90\x90", 6);
+    /* mov ax,10ff; jmp ax. The two rewritten NOPs lead to DOS exit. */
+    memcpy(image + 6, "\xb8\xff\x10\xff\xe0", 5);
+    memcpy(image + 0x1002, "\xb8\x00\x4c\xcd\x21", 5);
+    file = fopen(path, "wb");
+    ok = file && fwrite(image, 1, sizeof(image), file) == sizeof(image);
+    if (file && fclose(file) != 0) ok = 0;
+    return ok;
+}
+
+static void run_written_case(uint64_t skip_start, uint64_t skip_end, uint64_t expected, int filtered)
+{
+    xxdebug *d = NULL;
+    xxdebug_launch_options opts;
+    xxdebug_event ev;
+    uint32_t id = 0;
+    char path[128];
+    memset(&opts, 0, sizeof(opts));
+    CHECK(make_written_fixture(path, sizeof(path)));
+    opts.path = path;
+    opts.format = XXDEBUG_FORMAT_COM;
+    /* Zero selects the common adapters' default COM module base 0x8240. */
+    CHECK_OK(xxdebug_create(xxdebug_backend_emul(), NULL, &d));
+    CHECK_OK(xxdebug_launch(d, &opts));
+    CHECK_OK(next_event(d, &ev, NULL));
+    CHECK(ev.kind == XXDEBUG_EVENT_PROCESS_CREATED);
+    CHECK(ev.u.module.base == 0); /* DOS uses flat physical addresses. */
+    if (filtered) CHECK_OK(xxdebug_set_breakpoint(d, XXDEBUG_BP_EXECUTE_WRITTEN, 0, 1, 0, &id));
+    if (skip_end > skip_start) CHECK_OK(xxdebug_set_written_skip(d, skip_start, skip_end));
+    CHECK_OK(xxdebug_continue(d, 0));
+    CHECK_OK(next_event(d, &ev, NULL));
+    if (!filtered) {
+        CHECK(ev.kind == XXDEBUG_EVENT_PROCESS_EXITED);
+        goto done;
+    }
+    CHECK(ev.kind == XXDEBUG_EVENT_BREAKPOINT && ev.u.breakpoint.id == id && ev.u.breakpoint.type == XXDEBUG_BP_EXECUTE_WRITTEN);
+    CHECK(ev.address == expected);
+    /* Reset leaves the breakpoint armed but clears both pages, so executing
+     * them again produces no altered control flow or duplicate stop. */
+    CHECK_OK(xxdebug_reset_written_pages(d));
+    CHECK_OK(xxdebug_continue(d, 0));
+    CHECK_OK(next_event(d, &ev, NULL));
+    CHECK(ev.kind == XXDEBUG_EVENT_PROCESS_EXITED && ev.u.exit.exit_code == 0);
+done:
+    xxdebug_destroy(d);
+    remove(path);
+}
+
+static void test_written_pages(void)
+{
+    xxdebug *d = NULL;
+    xxdebug_bp_support support;
+    const xxdebug_backend *native = xxdebug_backend_native();
+    size_t count = 99;
+
+    CHECK_OK(xxdebug_create(xxdebug_backend_emul(), NULL, &d));
+    CHECK_OK(xxdebug_get_breakpoint_support(d, 0, XXDEBUG_BP_EXECUTE_WRITTEN, &support));
+    CHECK(support.sizes & 1u);
+    CHECK_OK(xxdebug_set_written_skip(d, UINT64_C(0x1000), UINT64_C(0x2000)));
+    CHECK_OK(xxdebug_reset_written_pages(d));
+    xxdebug_destroy(d);
+    d = NULL;
+    if (native) {
+        uint32_t id = 123;
+        CHECK_OK(xxdebug_create(native, NULL, &d));
+        CHECK(xxdebug_get_breakpoint_support(d, 0, XXDEBUG_BP_EXECUTE_WRITTEN, &support) == XXDEBUG_E_UNSUPPORTED);
+        CHECK(xxdebug_set_breakpoint(d, XXDEBUG_BP_EXECUTE_WRITTEN, 0, 1, 0, &id) == XXDEBUG_E_UNSUPPORTED && id == 0);
+        CHECK(xxdebug_set_written_skip(d, 0, 1) == XXDEBUG_E_UNSUPPORTED);
+        CHECK(xxdebug_reset_written_pages(d) == XXDEBUG_E_UNSUPPORTED);
+        CHECK_OK(xxdebug_list_breakpoints(d, NULL, 0, &count));
+        CHECK(count == 0);
+    }
+    /* Full execution, no skip, each side of the page boundary skipped. */
+    run_written_case(0, 0, 0, 0);
+    run_written_case(0, 0, UINT64_C(0x923f), 1);
+    run_written_case(UINT64_C(0x923f), UINT64_C(0x9240), UINT64_C(0x9240), 1);
+    run_written_case(UINT64_C(0x9240), UINT64_C(0x9241), UINT64_C(0x923f), 1);
+done:
+    xxdebug_destroy(d);
+}
+
 int main(int argc, char **argv)
 {
     static const scenario emul_scenarios[] = {
@@ -830,6 +923,7 @@ int main(int argc, char **argv)
             run_scenario(xxdebug_backend_emul(), &emul_scenarios[i],
                 XXDEBUG_BP_SOFTWARE);
         test_callbacks_com();
+        test_written_pages();
         fixture_path(path, sizeof(path), "test_fault64");
         test_fault(xxdebug_backend_emul(), path);
         fixture_path(path, sizeof(path), "test_spin64");

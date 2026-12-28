@@ -104,6 +104,8 @@ struct xxdebug {
     int user_step_pending;
     uint64_t user_step_tid;
     volatile int break_requested;
+    xxdebug_poll_fn poll;
+    void *poll_context;
     uint32_t os_error;
     /* Addresses whose INT3 was recently taken out of memory. A thread may
      * have trapped on one just before (its event still queued); such a
@@ -693,7 +695,7 @@ static xxdebug_status bp_disarm(xxdebug *debugger, xxdebug_bp_entry *bp)
 static int bp_is_execute(xxdebug_bp_type type)
 {
     return type == XXDEBUG_BP_SOFTWARE || type == XXDEBUG_BP_HW_EXECUTE || type == XXDEBUG_BP_HIDDEN ||
-           type == XXDEBUG_BP_TRACE || type == XXDEBUG_BP_MEMORY_EXECUTE;
+           type == XXDEBUG_BP_TRACE || type == XXDEBUG_BP_MEMORY_EXECUTE || type == XXDEBUG_BP_EXECUTE_WRITTEN;
 }
 
 static int bp_is_hidden(xxdebug_bp_type type)
@@ -707,7 +709,14 @@ xxdebug_status xxdebug_get_breakpoint_support(xxdebug *debugger, uint64_t tid, x
     xxdebug_mode mode;
     int own;
     if (support) memset(support, 0, sizeof(*support));
-    if (!debugger || !support || type < XXDEBUG_BP_SOFTWARE || type > XXDEBUG_BP_MEMORY_ACCESS) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (!debugger || !support || type < XXDEBUG_BP_SOFTWARE || type > XXDEBUG_BP_EXECUTE_WRITTEN) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (type == XXDEBUG_BP_EXECUTE_WRITTEN) {
+#ifdef XXDEBUG_HAVE_EMUL
+        if (debugger->backend != xxdebug_backend_emul()) return XXDEBUG_E_UNSUPPORTED;
+#else
+        return XXDEBUG_E_UNSUPPORTED;
+#endif
+    }
     caps = debugger->backend->caps;
     own = (caps & XXDEBUG_CAP_OWN_BREAKPOINTS) != 0;
     if (bp_is_monitored(type)) {
@@ -1793,6 +1802,14 @@ static int translate(xxdebug *debugger, xxdebug_event *event)
     }
 }
 
+xxdebug_status xxdebug_set_poll(xxdebug *debugger, xxdebug_poll_fn poll, void *context)
+{
+    if (!debugger) return XXDEBUG_E_INVALID_ARGUMENT;
+    debugger->poll = poll;
+    debugger->poll_context = context;
+    return XXDEBUG_OK;
+}
+
 xxdebug_status xxdebug_wait_event(xxdebug *debugger, xxdebug_event *event, uint32_t timeout_ms)
 {
     xxdebug_status status;
@@ -1800,8 +1817,14 @@ xxdebug_status xxdebug_wait_event(xxdebug *debugger, xxdebug_event *event, uint3
     if (debugger == NULL || event == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
     if (debugger->target != XXDEBUG_TARGET_RUNNING) return XXDEBUG_E_STATE;
     for (;;) {
+        int sliced = timeout_ms == XXDEBUG_INFINITE && debugger->poll != NULL;
         memset(event, 0, sizeof(*event));
-        status = debugger->backend->wait_event(debugger->state, event, timeout_ms);
+        status = debugger->backend->wait_event(debugger->state, event, sliced ? XXDEBUG_POLL_INTERVAL_MS : timeout_ms);
+        if (status == XXDEBUG_E_TIMEOUT && sliced) {
+            /* Zero is intentional: execution counts are backend-specific. */
+            if (debugger->poll && debugger->poll(debugger->poll_context, 0)) return XXDEBUG_E_TIMEOUT;
+            continue;
+        }
         if (status != XXDEBUG_OK) return status;
         debugger->target = XXDEBUG_TARGET_STOPPED;
         int monitoring = debugger->monitor.tid && debugger->monitor.tid == event->tid;
@@ -2158,6 +2181,27 @@ uint64_t xxdebug_emulated_range_end(xxdebug *debugger, uint64_t address, int cod
     (void)code;
 #endif
     return 0;
+}
+
+xxdebug_status xxdebug_set_written_skip(xxdebug *debugger, uint64_t start, uint64_t end)
+{
+    if (!debugger) return XXDEBUG_E_INVALID_ARGUMENT;
+#ifdef XXDEBUG_HAVE_EMUL
+    if (debugger->backend == xxdebug_backend_emul()) return xxdebug_emul_set_written_skip(debugger->state, start, end);
+#else
+    (void)start;
+    (void)end;
+#endif
+    return XXDEBUG_E_UNSUPPORTED;
+}
+
+xxdebug_status xxdebug_reset_written_pages(xxdebug *debugger)
+{
+    if (!debugger) return XXDEBUG_E_INVALID_ARGUMENT;
+#ifdef XXDEBUG_HAVE_EMUL
+    if (debugger->backend == xxdebug_backend_emul()) return xxdebug_emul_reset_written_pages(debugger->state);
+#endif
+    return XXDEBUG_E_UNSUPPORTED;
 }
 
 uint64_t xxdebug_flat_memory_size(const xxdebug *debugger)
@@ -2704,6 +2748,7 @@ xxdebug_status xxdebug_set_breakpoint_ex(xxdebug *debugger, xxdebug_bp_type type
                                          const xxdebug_bp_policy *policy, xxdebug_sw_encoding encoding, uint32_t *id)
 {
     xxdebug_bp_policy normalized;
+    if (id) *id = 0;
     if (!policy || policy->mode > XXDEBUG_BP_HIT_COUNT || (policy->mode == XXDEBUG_BP_HIT_COUNT && !policy->count) ||
         ((flags & XXDEBUG_BPF_TEMPORARY) && policy->mode != XXDEBUG_BP_HIT_ONESHOT))
         return XXDEBUG_E_INVALID_ARGUMENT;
@@ -3502,8 +3547,19 @@ xxdebug_status xxdebug_send_input(xxdebug *debugger, const void *bytes, size_t s
 #ifdef XXDEBUG_HAVE_EMUL
 extern xxdebug_status xxdebug_emul_post_window_message(void *, uint64_t, uint32_t, uint64_t, uint64_t);
 extern xxdebug_status xxdebug_emul_set_windows_native_dlls(void *, const char *const *, size_t);
+extern xxdebug_status xxdebug_emul_get_windows_teb(void *, uint64_t *);
 extern xxdebug_status xxdebug_emul_set_windows_activation_context(void *, int);
 #endif
+xxdebug_status xxdebug_get_windows_teb(xxdebug *debugger, uint64_t *address)
+{
+    if (!debugger || !address) return XXDEBUG_E_INVALID_ARGUMENT;
+    *address = 0;
+    if (xxdebug_is_running(debugger) || xxdebug_has_exited(debugger)) return XXDEBUG_E_STATE;
+#ifdef XXDEBUG_HAVE_EMUL
+    if (debugger->backend == xxdebug_backend_emul()) return xxdebug_emul_get_windows_teb(debugger->state, address);
+#endif
+    return XXDEBUG_E_UNSUPPORTED;
+}
 xxdebug_status xxdebug_set_windows_native_dlls(xxdebug *debugger, const char *const *names, size_t count)
 {
     if (!debugger || (count && !names)) return XXDEBUG_E_INVALID_ARGUMENT;
