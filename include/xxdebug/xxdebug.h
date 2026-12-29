@@ -62,7 +62,7 @@ extern "C" {
 /* ABI 14 adds RISC-V register callbacks. ABI 13 added M680x callbacks. ABI 12 added MOS 6502. ABI 11 added SPU. ABI 10 added IA-64. ABI 9 added PowerPC, ABI 8 Z80/8080, ABI 7 MC68000,
  * ABI 6 MIPS64, ABI 5 MIPS32,
  * ABI 4 ARM32, and ABI 3 the image-base override. Recompile backends/clients. */
-#define XXDEBUG_BACKEND_ABI 14u
+#define XXDEBUG_BACKEND_ABI 15u
 
 typedef struct xxdebug xxdebug;
 
@@ -634,6 +634,26 @@ typedef uint32_t xxdebug_resume_mode;
  * resume: tid selects the thread to step in XXDEBUG_RESUME_STEP mode;
  *   pass_exception delivers the pending exception/signal to the target.
  */
+/* Memory-map queries describe the region containing an address. State and
+ * protection values intentionally match Windows VirtualQuery constants so a
+ * native adapter can preserve the operating-system reason without translation. */
+#define XXDEBUG_MEMORY_COMMIT UINT32_C(0x1000)
+#define XXDEBUG_MEMORY_RESERVE UINT32_C(0x2000)
+#define XXDEBUG_MEMORY_FREE UINT32_C(0x10000)
+#define XXDEBUG_MEMORY_PAGE_NOACCESS UINT32_C(0x01)
+#define XXDEBUG_MEMORY_PAGE_READONLY UINT32_C(0x02)
+#define XXDEBUG_MEMORY_PAGE_READWRITE UINT32_C(0x04)
+#define XXDEBUG_MEMORY_PAGE_WRITECOPY UINT32_C(0x08)
+#define XXDEBUG_MEMORY_PAGE_EXECUTE UINT32_C(0x10)
+#define XXDEBUG_MEMORY_PAGE_EXECUTE_READ UINT32_C(0x20)
+#define XXDEBUG_MEMORY_PAGE_EXECUTE_READWRITE UINT32_C(0x40)
+#define XXDEBUG_MEMORY_PAGE_EXECUTE_WRITECOPY UINT32_C(0x80)
+#define XXDEBUG_MEMORY_PAGE_GUARD UINT32_C(0x100)
+typedef struct xxdebug_memory_info {
+    uint64_t base, size;
+    uint32_t state, protection;
+} xxdebug_memory_info;
+
 typedef struct xxdebug_backend {
     uint32_t abi; /* XXDEBUG_BACKEND_ABI */
     const char *name;
@@ -699,6 +719,8 @@ typedef struct xxdebug_backend {
     xxdebug_status (*set_m680x_regs)(void *state, uint64_t tid, const xxdebug_m680x_regs *regs);
     xxdebug_status (*get_riscv_regs)(void *state, uint64_t tid, xxdebug_riscv_regs *regs);
     xxdebug_status (*set_riscv_regs)(void *state, uint64_t tid, const xxdebug_riscv_regs *regs);
+    /* ABI 15 optional memory protection/commitment query. */
+    xxdebug_status (*query_memory)(void *state, uint64_t address, xxdebug_memory_info *info);
 } xxdebug_backend;
 
 /* Built-in engines. A backend that is not compiled for this host returns
@@ -865,7 +887,9 @@ XXDEBUG_API uint64_t xxdebug_pid(const xxdebug *debugger);
 XXDEBUG_API uint64_t xxdebug_current_thread(const xxdebug *debugger);
 XXDEBUG_API xxdebug_status xxdebug_list_threads(xxdebug *debugger, uint64_t *tids, size_t capacity, size_t *count);
 
-/* Memory. Reads hide debugger-inserted traps; writes keep them in place. */
+/* Memory. Reads hide debugger-inserted traps; writes keep them in place.
+ * query_memory is optional and reports the region containing an address. */
+XXDEBUG_API xxdebug_status xxdebug_query_memory(xxdebug *debugger, uint64_t address, xxdebug_memory_info *info);
 XXDEBUG_API xxdebug_status xxdebug_read_memory(xxdebug *debugger, uint64_t address, void *buffer, size_t size, size_t *done);
 XXDEBUG_API xxdebug_status xxdebug_write_memory(xxdebug *debugger, uint64_t address, const void *buffer, size_t size, size_t *done);
 

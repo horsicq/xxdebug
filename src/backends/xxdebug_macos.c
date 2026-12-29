@@ -1842,7 +1842,8 @@ static const xxdebug_backend mac_backend = {XXDEBUG_BACKEND_ABI,
                                             NULL,  /* M680x get */
                                             NULL, /* M680x set */
                                             NULL, /* RISC-V get */
-                                            NULL}; /* RISC-V set */
+                                            NULL, /* RISC-V set */
+                                            NULL}; /* memory query: strict capture fallback */
 
 const xxdebug_backend *xxdebug_backend_macos(void)
 {

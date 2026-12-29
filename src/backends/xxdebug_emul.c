@@ -2015,7 +2015,8 @@ static const xxdebug_backend emul_backend = {XXDEBUG_BACKEND_ABI,
                                              emul_get_m680x_regs,
                                              emul_set_m680x_regs,
                                              emul_get_riscv_regs,
-                                             emul_set_riscv_regs};
+                                             emul_set_riscv_regs,
+                                             NULL}; /* memory query: strict capture fallback */
 
 const xxdebug_backend *xxdebug_backend_emul(void)
 {

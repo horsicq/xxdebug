@@ -2087,6 +2087,22 @@ xxdebug_status xxdebug_list_threads(xxdebug *debugger, uint64_t *tids, size_t ca
     return debugger->backend->list_threads(debugger->state, tids, capacity, count);
 }
 
+xxdebug_status xxdebug_query_memory(xxdebug *debugger, uint64_t address, xxdebug_memory_info *info)
+{
+    xxdebug_status status;
+    if (info != NULL) memset(info, 0, sizeof(*info));
+    if (debugger == NULL || info == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (!target_created(debugger)) return XXDEBUG_E_STATE;
+    if (debugger->backend->query_memory == NULL) return XXDEBUG_E_UNSUPPORTED;
+    status = debugger->backend->query_memory(debugger->state, address, info);
+    if (status != XXDEBUG_OK) return status;
+    if (info->base > address || info->size == 0 || info->base > UINT64_MAX - info->size || info->base + info->size <= address) {
+        memset(info, 0, sizeof(*info));
+        return XXDEBUG_E_IO;
+    }
+    return XXDEBUG_OK;
+}
+
 xxdebug_status xxdebug_read_memory(xxdebug *debugger, uint64_t address, void *buffer, size_t size, size_t *done)
 {
     size_t local = 0;

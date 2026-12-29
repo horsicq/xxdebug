@@ -813,6 +813,22 @@ static xxdebug_status win_read_memory(void *state, uint64_t address, void *buffe
     return total == 0 && size != 0 ? XXDEBUG_E_ACCESS : XXDEBUG_OK;
 }
 
+static xxdebug_status win_query_memory(void *state, uint64_t address, xxdebug_memory_info *info)
+{
+    win_state *st = (win_state *)state;
+    MEMORY_BASIC_INFORMATION memory;
+    if (info != NULL) memset(info, 0, sizeof(*info));
+    if (info == NULL) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (st->process == NULL) return XXDEBUG_E_STATE;
+    if (address > (uint64_t)(uintptr_t)-1) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (VirtualQueryEx(st->process, (LPCVOID)(uintptr_t)address, &memory, sizeof(memory)) == 0) return os_fail(st);
+    info->base = (uint64_t)(uintptr_t)memory.BaseAddress;
+    info->size = (uint64_t)memory.RegionSize;
+    info->state = (uint32_t)memory.State;
+    info->protection = (uint32_t)memory.Protect;
+    return XXDEBUG_OK;
+}
+
 static xxdebug_status win_write_memory(void *state, uint64_t address, const void *buffer, size_t size, size_t *done)
 {
     win_state *st = (win_state *)state;
@@ -1121,7 +1137,8 @@ static const xxdebug_backend win_backend = {XXDEBUG_BACKEND_ABI,
                                             NULL,  /* M680x get */
                                             NULL, /* M680x set */
                                             NULL, /* RISC-V get */
-                                            NULL}; /* RISC-V set */
+                                            NULL, /* RISC-V set */
+                                            win_query_memory};
 
 const xxdebug_backend *xxdebug_backend_windows(void)
 {

@@ -45,6 +45,14 @@ add_test(NAME xxdebug_tests
         $<TARGET_FILE:xxdebug_target_faults>)
 set_tests_properties(xxdebug_tests PROPERTIES TIMEOUT 300)
 
+if(XXDEBUG_WITH_EMUL)
+    add_executable(xxdebug_arm_dll_callbacks_tests test_arm_dll_callbacks.c)
+    target_link_libraries(xxdebug_arm_dll_callbacks_tests PRIVATE xxdebug::xxdebug)
+    target_compile_features(xxdebug_arm_dll_callbacks_tests PRIVATE c_std_11)
+    add_test(NAME xxdebug_arm_dll_callbacks COMMAND xxdebug_arm_dll_callbacks_tests)
+    set_tests_properties(xxdebug_arm_dll_callbacks PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+endif()
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND XXDEBUG_WITH_NATIVE)
     add_executable(xxdebug_native_stdio_tests test_native_stdio.c)
     target_link_libraries(xxdebug_native_stdio_tests PRIVATE xxdebug::xxdebug Threads::Threads)
