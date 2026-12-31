@@ -919,6 +919,10 @@ XXDEBUG_API xxdebug_status xxdebug_set_written_skip(xxdebug *debugger, uint64_t 
  * skip ranges installed. Only the built-in emulator supports this operation. */
 XXDEBUG_API xxdebug_status xxdebug_reset_written_pages(xxdebug *debugger);
 
+/* Set a hard guest-instruction budget before launching the built-in emulator.
+ * Zero disables the limit. Other backends return XXDEBUG_E_UNSUPPORTED. */
+XXDEBUG_API xxdebug_status xxdebug_set_instruction_limit(xxdebug *debugger, uint64_t limit);
+
 /* Exclusive end of a known zero-based emulated address space. Zero means
  * no bound is known. A nonzero value does not guarantee read permissions. */
 XXDEBUG_API uint64_t xxdebug_flat_memory_size(const xxdebug *debugger);

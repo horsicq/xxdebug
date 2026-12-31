@@ -2220,6 +2220,17 @@ xxdebug_status xxdebug_reset_written_pages(xxdebug *debugger)
     return XXDEBUG_E_UNSUPPORTED;
 }
 
+xxdebug_status xxdebug_set_instruction_limit(xxdebug *debugger, uint64_t limit)
+{
+    if (!debugger) return XXDEBUG_E_INVALID_ARGUMENT;
+#ifdef XXDEBUG_HAVE_EMUL
+    if (debugger->backend == xxdebug_backend_emul()) return xxdebug_emul_set_instruction_limit(debugger->state, limit);
+#else
+    (void)limit;
+#endif
+    return XXDEBUG_E_UNSUPPORTED;
+}
+
 uint64_t xxdebug_flat_memory_size(const xxdebug *debugger)
 {
 #ifdef XXDEBUG_HAVE_EMUL

@@ -64,6 +64,7 @@ typedef struct emul_state {
     char *path;
     char *working_directory;
     uint64_t slice;
+    uint64_t instruction_limit, instruction_count;
     uint32_t entry_id; /* Only the automatic stop belongs to the loader. */
     uint64_t image_entry; /* Image entry/first ELF initializer, before loader startup. */
     int capture_output;
@@ -568,6 +569,7 @@ static xxdebug_status emul_launch(void *state, const xxdebug_launch_options *opt
 #endif
 
     if (st->phase != EMUL_IDLE && st->phase != EMUL_DONE) return XXDEBUG_E_STATE;
+    st->instruction_count = 0u;
     emul_unload(st);
     if (format == XXDEBUG_FORMAT_AUTO) format = detect_format(opts->path);
     if (format == XXDEBUG_FORMAT_AUTO) return XXDEBUG_E_BAD_IMAGE;
@@ -978,6 +980,16 @@ static xxdebug_status emul_wait_event(void *state, xxdebug_event *event, uint32_
                     return emul_deliver(st, event);
                 }
             }
+            if (st->instruction_limit && st->instruction_count >= st->instruction_limit) {
+                emul_event_base(event, XXDEBUG_EVENT_EXCEPTION, address);
+                event->u.exception.os_code = XXEMUL_STATUS_LIMIT_REACHED;
+                event->u.exception.first_chance = 1;
+                event->u.exception.code = XXDEBUG_EXC_OTHER;
+                snprintf(st->fault_detail, sizeof(st->fault_detail), "guest instruction limit reached");
+                st->fault_pending = 1;
+                return emul_deliver(st, event);
+            }
+            ++st->instruction_count;
             stop = emul_step_once(st, event);
             if (st->out_size != 0) {
                 if (stop) {
@@ -1207,6 +1219,16 @@ xxdebug_status xxdebug_emul_reset_written_pages(void *state)
     if (!st) return XXDEBUG_E_INVALID_ARGUMENT;
     if (st->written_pages) memset(st->written_pages, 0, EMUL_WRITTEN_CAPACITY * sizeof(*st->written_pages));
     st->written_count = 0u;
+    return XXDEBUG_OK;
+}
+
+xxdebug_status xxdebug_emul_set_instruction_limit(void *state, uint64_t limit)
+{
+    emul_state *st = (emul_state *)state;
+    if (!st) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (st->phase != EMUL_IDLE) return XXDEBUG_E_STATE;
+    st->instruction_limit = limit;
+    st->instruction_count = 0u;
     return XXDEBUG_OK;
 }
 

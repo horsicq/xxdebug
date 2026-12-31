@@ -78,6 +78,7 @@ const char *xxdebug_emul_loader_operation(void *state, uint64_t address);
 uint64_t xxdebug_emul_range_end(void *state, uint64_t address, int code);
 xxdebug_status xxdebug_emul_set_written_skip(void *state, uint64_t start, uint64_t end);
 xxdebug_status xxdebug_emul_reset_written_pages(void *state);
+xxdebug_status xxdebug_emul_set_instruction_limit(void *state, uint64_t limit);
 uint64_t xxdebug_emul_flat_memory_size(void *state);
 xxdebug_status xxdebug_emul_probe_elf_image(const char *path, xxdebug_format format, uint64_t *entry, xxdebug_elf_function_fn visit, void *context, int *executable);
 void xxdebug_emul_note_entry(void *state, uint32_t id);
