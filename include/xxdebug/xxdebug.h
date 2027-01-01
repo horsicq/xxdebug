@@ -550,6 +550,8 @@ typedef uint32_t xxdebug_launch_flags;
     UINT32_C(4)                                   /* emulator: OUTPUT events \
                                                      instead of host stdout */
 #define XXDEBUG_LAUNCH_AUTO_PAGES UINT32_C(32) /* Linux: opt in to launch-time ELF data page monitoring */
+#define XXDEBUG_LAUNCH_WINDOWS_DEP_OFF UINT32_C(64) /* emulator: Windows data pages run code; a real process ignores it */
+#define XXDEBUG_LAUNCH_WINDOWS_DEP_ON UINT32_C(128) /* emulator: they never do; neither flag: as Windows decides */
 #define XXDEBUG_LAUNCH_NO_EXITKILL UINT32_C(16) /* Linux: omit PTRACE_O_EXITKILL */
 #define XXDEBUG_LAUNCH_REDIRECT_STDIO UINT32_C(8) /* native POSIX: child-only stdio descriptors */
 

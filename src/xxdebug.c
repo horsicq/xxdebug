@@ -808,8 +808,16 @@ static xxdebug_status bp_prepare(xxdebug *debugger, xxdebug_bp_type type, uint64
         }
     }
     if (bp_is_execute(type) && size == 0) size = 1u;
-    if ((size != 1u && size != 2u && size != 4u && size != 8u) || !(support.sizes & size)) return XXDEBUG_E_INVALID_ARGUMENT;
-    if ((uint64_t)(size - 1u) > UINT64_MAX - address || (support.aligned && (address & (uint64_t)(size - 1u)))) return XXDEBUG_E_INVALID_ARGUMENT;
+    if (own && (debugger->backend->caps & XXDEBUG_CAP_EMULATED) &&
+        (type == XXDEBUG_BP_HW_WRITE || type == XXDEBUG_BP_HW_ACCESS)) {
+        /* Emulated data watches are checked by interval overlap in the backend
+         * (bp->size is a byte span), not by DR7 LEN bits: a write range of any
+         * positive length is valid, as in the direct emulator script adapter. */
+        if (!size || (uint64_t)(size - 1u) > UINT64_MAX - address) return XXDEBUG_E_INVALID_ARGUMENT;
+    } else {
+        if ((size != 1u && size != 2u && size != 4u && size != 8u) || !(support.sizes & size)) return XXDEBUG_E_INVALID_ARGUMENT;
+        if ((uint64_t)(size - 1u) > UINT64_MAX - address || (support.aligned && (address & (uint64_t)(size - 1u)))) return XXDEBUG_E_INVALID_ARGUMENT;
+    }
     if (!own && type != XXDEBUG_BP_SOFTWARE && !bp_is_monitored(type)) {
         slot = old && old->hw_slot >= 0 ? old->hw_slot : hw_free_slot(debugger);
         if (slot < 0) return XXDEBUG_E_NO_RESOURCES;

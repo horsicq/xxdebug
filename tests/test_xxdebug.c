@@ -855,6 +855,41 @@ done:
     remove(path);
 }
 
+static void test_emul_range_watchpoint(void)
+{
+    xxdebug *d = NULL;
+    xxdebug_launch_options opts;
+    xxdebug_event ev;
+    uint32_t range_bp = 0, outside_bp = 0;
+    char path[128];
+    memset(&opts, 0, sizeof(opts));
+
+    /* The written-pages fixture stores a word at linear 0x923f. A write watch
+     * with a multi-byte span larger than DR7 LEN encodings must be accepted on
+     * the emulated backend and fire on a write anywhere inside the span. */
+    CHECK(make_written_fixture(path, sizeof(path)));
+    opts.path = path;
+    opts.format = XXDEBUG_FORMAT_COM;
+    CHECK_OK(xxdebug_create(xxdebug_backend_emul(), NULL, &d));
+    CHECK_OK(xxdebug_launch(d, &opts));
+    CHECK_OK(next_event(d, &ev, NULL));
+    CHECK(ev.kind == XXDEBUG_EVENT_PROCESS_CREATED);
+    CHECK(xxdebug_set_breakpoint(d, XXDEBUG_BP_HW_WRITE, 0x9230u, 0u, 0, &range_bp) == XXDEBUG_E_INVALID_ARGUMENT);
+    CHECK_OK(xxdebug_set_breakpoint(d, XXDEBUG_BP_HW_WRITE, 0x9230u, 32u, 0, &range_bp));
+    CHECK_OK(xxdebug_set_breakpoint(d, XXDEBUG_BP_HW_WRITE, 0x9300u, 32u, 0, &outside_bp));
+    CHECK_OK(xxdebug_continue(d, 0));
+    CHECK_OK(next_event(d, &ev, NULL));
+    CHECK(ev.kind == XXDEBUG_EVENT_WATCHPOINT && ev.u.breakpoint.id == range_bp && ev.u.breakpoint.is_write);
+    CHECK_OK(xxdebug_remove_breakpoint(d, range_bp));
+    CHECK_OK(xxdebug_remove_breakpoint(d, outside_bp));
+    CHECK_OK(xxdebug_continue(d, 0));
+    CHECK_OK(next_event(d, &ev, NULL));
+    CHECK(ev.kind == XXDEBUG_EVENT_PROCESS_EXITED);
+done:
+    xxdebug_destroy(d);
+    remove(path);
+}
+
 static void test_written_pages(void)
 {
     xxdebug *d = NULL;
@@ -923,6 +958,7 @@ int main(int argc, char **argv)
             run_scenario(xxdebug_backend_emul(), &emul_scenarios[i],
                 XXDEBUG_BP_SOFTWARE);
         test_callbacks_com();
+        test_emul_range_watchpoint();
         test_written_pages();
         fixture_path(path, sizeof(path), "test_fault64");
         test_fault(xxdebug_backend_emul(), path);

@@ -650,6 +650,8 @@ static xxdebug_status emul_launch(void *state, const xxdebug_launch_options *opt
     /* PE process startup may first execute loader/TLS notifications. Capture
      * its real image entry before start_process changes the initial PC. */
     if ((format == XXDEBUG_FORMAT_PE32 || format == XXDEBUG_FORMAT_PE64) && !entryless_pe_dll(st->emu)) (void)xxemul_get_current_address(st->emu, &mapped_entry);
+    if (opts->flags & (XXDEBUG_LAUNCH_WINDOWS_DEP_OFF | XXDEBUG_LAUNCH_WINDOWS_DEP_ON))
+        (void)xxemul_windows_set_dep(st->emu, (opts->flags & XXDEBUG_LAUNCH_WINDOWS_DEP_OFF) ? XXEMUL_WINDOWS_DEP_OFF : XXEMUL_WINDOWS_DEP_ON);
     /* DOS_EXE selects the loader rules. The running process uses the MZ ABI. */
     if (format == XXDEBUG_FORMAT_DOS_EXE) format = XXDEBUG_FORMAT_MZ;
     if (format != XXDEBUG_FORMAT_CPM_Z80 && format != XXDEBUG_FORMAT_CPM_8080)
