@@ -808,7 +808,7 @@ static xxdebug_status bp_prepare(xxdebug *debugger, xxdebug_bp_type type, uint64
         }
     }
     if (bp_is_execute(type) && size == 0) size = 1u;
-    if (own && (debugger->backend->caps & XXDEBUG_CAP_EMULATED) &&
+    if (own && debugger->backend == xxdebug_backend_emul() &&
         (type == XXDEBUG_BP_HW_WRITE || type == XXDEBUG_BP_HW_ACCESS)) {
         /* Emulated data watches are checked by interval overlap in the backend
          * (bp->size is a byte span), not by DR7 LEN bits: a write range of any

@@ -229,8 +229,10 @@ selectors, and also `pc` (the linear address of the next instruction) and
   Data types are `XXDEBUG_BP_HW_READ`, `XXDEBUG_BP_HW_WRITE`,
   `XXDEBUG_BP_HW_ACCESS` (read/write), and the corresponding
   `XXDEBUG_BP_HIDDEN_READ`, `XXDEBUG_BP_HIDDEN_WRITE`,
-  `XXDEBUG_BP_HIDDEN_ACCESS`. The emulator supports 1/2/4/8-byte watched
-  ranges, including unaligned addresses. Its memory hook ignores instruction
+  `XXDEBUG_BP_HIDDEN_ACCESS`. The emulator checks `XXDEBUG_BP_HW_WRITE` and
+  `XXDEBUG_BP_HW_ACCESS` watches by interval overlap and accepts any positive
+  byte span (with overflow checks) at unaligned addresses, while other watched
+  data types keep the 1/2/4/8-byte widths. Its memory hook ignores instruction
   fetch and debugger memory inspection/patching. Read-only ignores writes;
   read/write matches either data access. Events report after the instruction.
 

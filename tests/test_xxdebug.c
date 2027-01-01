@@ -870,18 +870,34 @@ static void test_emul_range_watchpoint(void)
     CHECK(make_written_fixture(path, sizeof(path)));
     opts.path = path;
     opts.format = XXDEBUG_FORMAT_COM;
+
+    /* Phase 1: an outside-only range watch at 0x9300..0x9320 must not fire on
+     * the word write at 0x923f; the guest runs to its natural exit. */
+    CHECK_OK(xxdebug_create(xxdebug_backend_emul(), NULL, &d));
+    CHECK_OK(xxdebug_launch(d, &opts));
+    CHECK_OK(next_event(d, &ev, NULL));
+    CHECK(ev.kind == XXDEBUG_EVENT_PROCESS_CREATED);
+    CHECK_OK(xxdebug_set_breakpoint(d, XXDEBUG_BP_HW_WRITE, 0x9300u, 32u, 0, &outside_bp));
+    CHECK_OK(xxdebug_continue(d, 0));
+    CHECK_OK(next_event(d, &ev, NULL));
+    CHECK(ev.kind == XXDEBUG_EVENT_PROCESS_EXITED);
+    xxdebug_destroy(d);
+    d = NULL;
+
+    /* Phase 2: a range write watch spanning 0x9230..0x9250 accepts a non-DR7
+     * byte span and catches the write crossing 0x923f/0x9240. */
+    CHECK(make_written_fixture(path, sizeof(path)));
+    opts.path = path;
     CHECK_OK(xxdebug_create(xxdebug_backend_emul(), NULL, &d));
     CHECK_OK(xxdebug_launch(d, &opts));
     CHECK_OK(next_event(d, &ev, NULL));
     CHECK(ev.kind == XXDEBUG_EVENT_PROCESS_CREATED);
     CHECK(xxdebug_set_breakpoint(d, XXDEBUG_BP_HW_WRITE, 0x9230u, 0u, 0, &range_bp) == XXDEBUG_E_INVALID_ARGUMENT);
     CHECK_OK(xxdebug_set_breakpoint(d, XXDEBUG_BP_HW_WRITE, 0x9230u, 32u, 0, &range_bp));
-    CHECK_OK(xxdebug_set_breakpoint(d, XXDEBUG_BP_HW_WRITE, 0x9300u, 32u, 0, &outside_bp));
     CHECK_OK(xxdebug_continue(d, 0));
     CHECK_OK(next_event(d, &ev, NULL));
     CHECK(ev.kind == XXDEBUG_EVENT_WATCHPOINT && ev.u.breakpoint.id == range_bp && ev.u.breakpoint.is_write);
     CHECK_OK(xxdebug_remove_breakpoint(d, range_bp));
-    CHECK_OK(xxdebug_remove_breakpoint(d, outside_bp));
     CHECK_OK(xxdebug_continue(d, 0));
     CHECK_OK(next_event(d, &ev, NULL));
     CHECK(ev.kind == XXDEBUG_EVENT_PROCESS_EXITED);
